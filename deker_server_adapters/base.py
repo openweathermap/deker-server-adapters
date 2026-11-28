@@ -498,7 +498,14 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         return result
 
     def __put_data(
-        self, array: ArrayT, bounds: Slice, body: bytes, *, timeout: int | SentinelType, token: AbstractToken
+        self,
+        array: ArrayT,
+        bounds: Slice,
+        body: bytes,
+        *,
+        timeout: int | SentinelType,
+        params: dict[str, str],
+        token: AbstractToken,
     ) -> None:
         """Send the bytes of a region of the array to the server.
 
@@ -507,6 +514,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         :param body: raw bytes of the region in the array dtype; empty bytes clear the region
         :param timeout: seconds to wait for the lock of each file, sent to the server; ``Sentinel`` - the default of
           the server
+        :param params: query parameters of the request besides the timeout: the ``background`` of a clearing
         :param token: token of the write operation; its start flag is closed right before the request
         :raises TokenCancelledError: if the token is cancelled before the request is sent
         :raises DekerLockError: if the array is held by another process
@@ -521,6 +529,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
             "data": body,
             **timeout_kwargs(timeout=timeout, default=self.ctx.config.write_lock_timeout),
         }
+        request_kwargs["params"] = {**request_kwargs.get("params", {}), **params}
         mark_started(token)
         # We write (v)array through the node it belongs in cluster
         try:
@@ -565,22 +574,37 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         check(token)
         processed = self._process_data(array.dtype, array.shape, data, bounds)
         region = np.broadcast_to(processed, array[bounds].shape)
-        self.__put_data(array, bounds, region.tobytes(), timeout=timeout, token=token)
+        self.__put_data(array, bounds, region.tobytes(), timeout=timeout, params={}, token=token)
 
-    def clear(self, array: ArrayT, bounds: Slice, *, timeout: int | SentinelType, token: AbstractToken) -> None:
+    def clear(
+        self,
+        array: ArrayT,
+        bounds: Slice,
+        *,
+        timeout: int | SentinelType,
+        background: bool,
+        _empty_trash: bool,
+        token: AbstractToken,
+    ) -> None:
         """Clear a region of the array/varray on the server: an empty body is sent for it.
 
         :param array: Instance of array/varray
         :param bounds: Part of the array/varray that will be cleared
         :param timeout: seconds to wait for the lock of each file, sent to the server; ``Sentinel`` - the default of
           the server
+        :param background: sent to the server: it answers right after the clearing and empties its trash in the
+          background
+        :param _empty_trash: taken for the common signature of the adapters and not used: the server empties its
+          trash after each clearing it makes, by ``background``
         :param token: token of the write operation
         :raises TokenCancelledError: if the token is cancelled before the request is sent
         :raises DekerServerError: if the server answered anything but 200
         :raises DekerTimeoutServer: if the server did not answer in time
         """
         check(token)
-        self.__put_data(array, bounds, b"", timeout=timeout, token=token)
+        self.__put_data(
+            array, bounds, b"", timeout=timeout, params={"background": str(background).lower()}, token=token
+        )
 
     def is_deleted(self, array: ArrayT) -> bool:
         """Check if array/varray was deleted on server: not checked, the server answers 404 to a deleted array.

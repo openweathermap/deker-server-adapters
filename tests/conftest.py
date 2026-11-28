@@ -54,10 +54,12 @@ def write_kwargs(method: str, *, timeout: int | SentinelType, token: AbstractTok
     :param method: the method
     :param timeout: the timeout of the call, for every method but the deletion
     :param token: the token of the call
-    :returns: the keyword arguments; the deletion empties the trash before it returns
+    :returns: the keyword arguments; the deletion and the clearing empty the trash before they return
     """
     if method == "delete":
         return {"background": False, "_empty_trash": True, "token": token}
+    if method == "clear":
+        return {"timeout": timeout, "background": False, "_empty_trash": True, "token": token}
     return {"timeout": timeout, "token": token}
 
 

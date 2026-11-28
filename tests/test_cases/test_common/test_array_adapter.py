@@ -37,7 +37,7 @@ from tests.params.slices import invalid_index_params, valid_index_params
 from deker_server_adapters import base
 from deker_server_adapters.array_adapter import ServerArrayAdapter
 from deker_server_adapters.collection_adapter import ServerCollectionAdapter
-from deker_server_adapters.errors import DekerServerError, DekerTimeoutServer
+from deker_server_adapters.errors import DekerClusterError, DekerServerError, DekerTimeoutServer
 from deker_server_adapters.factory import AdaptersFactory
 from deker_server_adapters.varray_adapter import ServerVarrayAdapter
 
@@ -299,7 +299,9 @@ def test_clear_sends_an_empty_body(
     wide_array: Array, httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, mock_status: None
 ):
     httpx_mock.add_response(url=re.compile(r".*/array/.*"))
-    server_array_adapter.clear(wide_array, np.index_exp[:, 1], timeout=Sentinel, token=DefaultToken())
+    server_array_adapter.clear(
+        wide_array, np.index_exp[:, 1], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+    )
     request = httpx_mock.get_requests()[-1]
     assert request.method == "PUT"
     assert request.content == b""
@@ -309,7 +311,12 @@ def test_clear_success(
     array: Array, httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, mock_status: None
 ):
     httpx_mock.add_response(url=re.compile(r".*array.*"))
-    assert server_array_adapter.clear(array, np.index_exp[:], timeout=Sentinel, token=DefaultToken()) is None
+    assert (
+        server_array_adapter.clear(
+            array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+        )
+        is None
+    )
 
 
 def test_delete_all_by_vid(
@@ -1002,3 +1009,78 @@ def test_delete_all_by_vid_cancelled_on_the_way(
     assert scope.cancelled
     paths = sorted(request.url.path.rsplit("/", 1)[-1] for request in httpx_mock.get_requests(method="DELETE"))
     assert paths == deleted
+
+
+@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize("empty_trash", [False, True])
+@pytest.mark.parametrize(
+    ("timeout", "parameters"),
+    [pytest.param(30, {"timeout": "30"}, id="given"), pytest.param(Sentinel, {}, id="not-given")],
+)
+def test_clear_sends_the_background_with_the_timeout(
+    array: Array,
+    httpx_mock: HTTPXMock,
+    server_array_adapter: ServerArrayAdapter,
+    mock_status: None,
+    background: bool,
+    empty_trash: bool,
+    timeout: int | SentinelType,
+    parameters: dict,
+):
+    """The server empties its trash by the background of the request; the service flag stays with the client."""
+    httpx_mock.add_response(url=re.compile(r".*/array.*"))
+    assert (
+        server_array_adapter.clear(
+            array,
+            np.index_exp[:],
+            timeout=timeout,
+            background=background,
+            _empty_trash=empty_trash,
+            token=DefaultToken(),
+        )
+        is None
+    )
+    (sent,) = (request for request in array_requests(httpx_mock) if request.method == "PUT")
+    assert dict(sent.url.params) == {**parameters, "background": str(background).lower()}
+    assert sent.content == b""
+
+
+def test_update_sends_no_background(
+    array: Array, httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, mock_status: None
+):
+    httpx_mock.add_response(url=re.compile(r".*/array.*"))
+    server_array_adapter.update(array, np.index_exp[:], np.zeros(1, dtype=np.int64), timeout=30, token=DefaultToken())
+    (sent,) = (request for request in array_requests(httpx_mock) if request.method == "PUT")
+    assert dict(sent.url.params) == {"timeout": "30"}
+
+
+@pytest.mark.parametrize(
+    ("status", "headers", "error"),
+    [
+        pytest.param(503, {"Retry-After": "7"}, DekerClusterError, id="503"),
+        pytest.param(504, {}, DekerTimeoutError, id="504"),
+        pytest.param(500, {}, DekerServerError, id="500"),
+    ],
+)
+def test_clear_reads_the_answer_by_the_common_rules(
+    array: Array,
+    httpx_mock: HTTPXMock,
+    server_array_adapter: ServerArrayAdapter,
+    mock_status: None,
+    status: int,
+    headers: dict,
+    error: type[Exception],
+):
+    message = "the text of the server"
+    httpx_mock.add_response(
+        url=re.compile(r".*/array.*"), status_code=status, headers=headers, json={"code": status, "message": message}
+    )
+    with pytest.raises(error) as raised:
+        server_array_adapter.clear(
+            array, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+        )
+    assert type(raised.value) is error
+    if status == 503:
+        assert raised.value.retry_after == 7
+    if status == 504:
+        assert message in str(raised.value)

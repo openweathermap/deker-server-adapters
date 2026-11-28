@@ -260,7 +260,12 @@ def test_clear_success(
     varray: VArray, httpx_mock: HTTPXMock, server_varray_adapter: ServerVarrayAdapter, mock_status: None
 ):
     httpx_mock.add_response(url=re.compile(r".*varray.*"))
-    assert server_varray_adapter.clear(varray, np.index_exp[:], timeout=Sentinel, token=DefaultToken()) is None
+    assert (
+        server_varray_adapter.clear(
+            varray, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+        )
+        is None
+    )
 
 
 def test_iter_success(
