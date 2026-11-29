@@ -79,6 +79,21 @@ FIRED_TOKENS = [
     pytest.param("cancelled", TokenCancelledError, id="cancelled"),
     pytest.param("timed-out", TokenTimeoutError, id="timed-out"),
 ]
+# the http timeout of a deletion, of the clearing of a collection and of the emptying of the trash, by the background
+# of the request: with it the server answers after the moves, so the client waits write_lock_timeout of the context
+# (1 s) and 5 s for the way there and back; without it the server answers after the removal of its trash, which no
+# setting bounds, so the request goes without a timeout
+DELETION_TIMEOUTS = [
+    pytest.param(True, httpx.Timeout(6).as_dict(), id="background-waits-the-lock-and-5-s"),
+    pytest.param(False, httpx.Timeout(None).as_dict(), id="foreground-waits-without-a-limit"),
+]
+# timeouts the http client may be built with (httpx_conf of the client): none of them reaches a deletion
+CLIENT_TIMEOUTS = [
+    pytest.param(httpx.Timeout(5), id="client-5-s"),
+    pytest.param(httpx.Timeout(2), id="client-2-s"),
+    pytest.param(httpx.Timeout(60), id="client-60-s"),
+    pytest.param(httpx.Timeout(None), id="client-without-a-limit"),
+]
 
 
 def fired_token(kind: str) -> AbstractToken:

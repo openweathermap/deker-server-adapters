@@ -9,7 +9,7 @@ from deker.uri import Uri
 from deker_tools.cancel import check, mark_started
 from deker_tools.typings import Sentinel, SentinelType
 
-from deker_server_adapters.base import BaseServerAdapterMixin, raise_for_status, timeout_kwargs
+from deker_server_adapters.base import BaseServerAdapterMixin, deletion_kwargs, raise_for_status, timeout_kwargs
 from deker_server_adapters.consts import BAD_REQUEST, COLLECTION_NAME_PARAM, NOT_FOUND, STATUS_CREATED, STATUS_OK
 from deker_server_adapters.errors import DekerServerError
 from deker_server_adapters.httpx_client import HttpxClient
@@ -39,7 +39,7 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
 
         :param collection: Deker's collection instance
         :param background: sent to the server: it answers right after the deletion and empties its trash in the
-          background
+          background; it also sets how long the request waits, see ``deletion_kwargs``
         :param _empty_trash: taken for the common signature of the adapters and not used here: the server empties its
           trash after each deletion it makes, by ``background``
         :param token: token of the write operation
@@ -51,7 +51,8 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         check(token)
         mark_started(token)
         response = self.client.delete(
-            f"/{self.collection_url_prefix}/{collection.name}", params={"background": str(background).lower()}
+            f"/{self.collection_url_prefix}/{collection.name}",
+            **deletion_kwargs(background=background, write_lock_timeout=self.ctx.config.write_lock_timeout),
         )
 
         if response.status_code == STATUS_OK:
@@ -117,7 +118,7 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
 
         :param collection: Instance of Deker's collection
         :param background: sent to the server: it answers right after the clearing and empties its trash in the
-          background
+          background; it also sets how long the request waits, see ``deletion_kwargs``
         :param _empty_trash: taken for the common signature of the adapters and not used here: the server empties its
           trash after each clearing it makes, by ``background``
         :param token: token of the write operation
@@ -133,7 +134,7 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         response = self.client.put(
             f"/{self.collection_url_prefix}/{collection.name}/{array_type}",
             json=[],
-            params={"background": str(background).lower()},
+            **deletion_kwargs(background=background, write_lock_timeout=self.ctx.config.write_lock_timeout),
         )
 
         if response.status_code == NOT_FOUND:
@@ -148,13 +149,17 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
     def empty_trash(self, *, background: bool) -> None:
         """Remove everything from the trash of the server: ``DELETE /trash``.
 
-        :param background: the server answers at once and removes in the background, its error goes to its log
+        :param background: the server answers at once and removes in the background, its error goes to its log; it
+          also sets how long the request waits, see ``deletion_kwargs``
         :raises DekerClusterError: if the server answered 503: it cannot take the request now
         :raises DekerTimeoutError: if the server answered 504
         :raises DekerServerError: if the server answered anything else but 200, for instance 500 when the trash is not
           emptied completely
         """
-        response = self.client.delete(f"/{get_api_version()}/trash", params={"background": str(background).lower()})
+        response = self.client.delete(
+            f"/{get_api_version()}/trash",
+            **deletion_kwargs(background=background, write_lock_timeout=self.ctx.config.write_lock_timeout),
+        )
         if response.status_code == STATUS_OK:
             return
 

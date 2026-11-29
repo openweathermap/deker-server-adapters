@@ -8,11 +8,9 @@ from deker.ABC.base_adapters import BaseArrayAdapter, BaseStorageAdapter
 from deker.arrays import Array
 from deker.ctx import CTX
 from deker.uri import Uri
-from deker_tools.cancel import check, mark_started
 
 from deker_server_adapters.base import ServerArrayAdapterMixin
-from deker_server_adapters.consts import STATUS_OK, ArrayType
-from deker_server_adapters.errors import DekerServerError
+from deker_server_adapters.consts import ArrayType
 from deker_server_adapters.httpx_client import HttpxClient
 
 if TYPE_CHECKING:
@@ -51,46 +49,13 @@ class ServerArrayAdapter(ServerArrayAdapterMixin[Array], BaseArrayAdapter[Uri]):
         )
         self.executor = executor
 
-    def _delete_by_id(self, id_: str) -> bool:
-        """Try to delete an Array by its id.
-
-        :param id_: Id of array.
-        :returns: ``True`` if the array was deleted, ``False`` if the server reported a failure
-        """
-        try:
-            response = self.client.delete(f"{self.collection_path.raw_url}/array/by-id/{id_}")
-            if response.status_code != STATUS_OK:
-                raise DekerServerError(response, "Couldn't delete the array")
-        except Exception:
-            return False
-        return True
-
     def delete_all_by_vid(self, vid: str, collection: "Collection", *, token: AbstractToken) -> None:
-        """Delete all the Arrays of a VArray, one request per Array in the executor.
+        """Do nothing: the request of ``delete`` of the VArray has deleted its Arrays on the server already.
 
-        The start flag of the token is closed before the first deletion is sent: from then on every Array is
-        deleted, whatever happens to the token.
+        The server deletes a VArray whole: its symlink, every Array it is made of and its json file, as
+        ``delete_main_file`` of the VArray adapter says. Nothing is left for the client to find or to send.
 
-        :param vid: Id of virtual array
-        :param collection: taken for the common signature of the adapters and not used here: the Arrays are found in
-          the list of the Arrays of the collection of the adapter
-        :param token: token of the write operation
-        :raises TokenCancelledError: if the token is cancelled before the first deletion is sent
-        :raises DekerServerError: if the list of the arrays could not be fetched or some Arrays were not deleted
+        :param vid: not used: see above
+        :param collection: not used: see above
+        :param token: not used: the deletion of the VArray has checked it and sent its request before
         """
-        check(token)
-        all_arrays_response = self.client.get(f"{self.collection_path.raw_url}/arrays/")
-        if all_arrays_response.status_code == STATUS_OK:
-            arrays_with_vid = [
-                array["id"] for array in all_arrays_response.json() if array["primary_attributes"].get("vid") == vid
-            ]
-            mark_started(token)
-            results = self.executor.map(self._delete_by_id, arrays_with_vid)
-            errors = []
-            for i, result in enumerate(results):
-                if not result:
-                    errors.append(arrays_with_vid[i])
-            if errors:
-                raise DekerServerError(message=f"Not all arrays were deleted. Failed arrays: {errors}")
-            return
-        raise DekerServerError(all_arrays_response, "Couldn't fetch list of the arrays")

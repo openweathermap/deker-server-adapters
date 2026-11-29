@@ -31,7 +31,9 @@ from deker_tools.typings import Sentinel, SentinelType
 from pytest_httpx import HTTPXMock
 
 from tests.conftest import (
+    CLIENT_TIMEOUTS,
     CLUSTER_MODE,
+    DELETION_TIMEOUTS,
     FIRED_TOKENS,
     array_operation_kwargs,
     cancel_and_answer,
@@ -174,16 +176,24 @@ def test_update_meta_success(varray: VArray, httpx_mock: HTTPXMock, server_varra
     )
 
 
-@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize(("background", "waits"), DELETION_TIMEOUTS)
+@pytest.mark.parametrize("client_timeout", CLIENT_TIMEOUTS)
 @pytest.mark.parametrize("empty_trash", [False, True])
-def test_delete_sends_the_background_and_no_timeout(
+def test_delete_sends_the_background_and_the_timeout_of_a_deletion(
     varray: VArray,
     httpx_mock: HTTPXMock,
     server_varray_adapter: ServerVarrayAdapter,
     background: bool,
+    waits: dict,
+    client_timeout: httpx.Timeout,
     empty_trash: bool,
 ):
-    """One request deletes the whole VArray on the server, which empties its trash by the background of the request."""
+    """One request deletes the whole VArray on the server, which empties its trash by the background of the request.
+
+    The request waits by the background, whatever timeout the http client has; the client of the fixtures is built
+    for this test alone.
+    """
+    server_varray_adapter.client.timeout = client_timeout
     httpx_mock.add_response(url=re.compile(r".*varray.*"))
     assert (
         server_varray_adapter.delete(varray, background=background, _empty_trash=empty_trash, token=DefaultToken())
@@ -192,7 +202,7 @@ def test_delete_sends_the_background_and_no_timeout(
     (sent,) = (r for r in httpx_mock.get_requests() if r.method == "DELETE")
     assert sent.url.path.endswith(f"/varray/by-id/{varray.id}")
     assert dict(sent.url.params) == {"background": str(background).lower()}
-    assert sent.extensions["timeout"] == server_varray_adapter.client.timeout.as_dict()  # the default of the client
+    assert sent.extensions["timeout"] == waits
 
 
 def test_delete_main_file_sends_nothing(

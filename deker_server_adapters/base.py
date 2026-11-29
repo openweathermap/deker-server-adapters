@@ -95,6 +95,23 @@ def timeout_kwargs(*, timeout: int | SentinelType, default: int) -> dict[str, An
     return kwargs
 
 
+def deletion_kwargs(*, background: bool, write_lock_timeout: int) -> dict[str, Any]:
+    """Build the arguments of the request of a deletion, of a clearing of a collection or of an emptying of the trash.
+
+    With ``background`` the server answers once the files are moved to its trash, which takes ``write_lock_timeout``
+    at most: the http client waits that long and ``NETWORK_TIMEOUT_MARGIN`` more. Without it the server answers once
+    its trash is emptied, which no setting bounds: the request goes with ``timeout=None``, the own value of httpx for
+    no timeout. It is given to the request itself, so a timeout the http client was built with (``httpx_conf`` of the
+    client) does not cut the wait.
+
+    :param background: sent to the server: it answers right after the moves and empties its trash in the background
+    :param write_lock_timeout: seconds of the setting of the client the server may wait for a file with
+    :returns: the ``params`` with the background, and the ``timeout`` of the http client for this request
+    """
+    timeout = Timeout(write_lock_timeout + NETWORK_TIMEOUT_MARGIN) if background else None
+    return {"params": {"background": str(background).lower()}, "timeout": timeout}
+
+
 def raise_for_status(response: Response | None, message: str) -> NoReturn:
     """Raise the error of deker for a response of the server which is not 200.
 
@@ -380,7 +397,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
 
         :param array: Array/Varray to be deleted
         :param background: sent to the server: it answers right after the deletion and empties its trash in the
-          background
+          background; it also sets how long the request waits, see ``deletion_kwargs``
         :param _empty_trash: taken for the common signature of the adapters and not used here: the server empties its
           trash after each deletion it makes, by ``background``
         :param token: token of the write operation
@@ -390,7 +407,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         """
         check(token)
         url = f"{self.path_stripped}/{self.type.name}/by-id/{array.id}"
-        request_kwargs: dict[str, Any] = {"params": {"background": str(background).lower()}}
+        request_kwargs = deletion_kwargs(background=background, write_lock_timeout=self.ctx.config.write_lock_timeout)
 
         mark_started(token)
         if self.client.cluster_mode and self.type == ArrayType.array:
@@ -670,6 +687,8 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: Optional["BaseVArrayAdapter"],
+        *,
+        for_deletion: bool = False,
     ) -> ArrayT | None:
         """Get array by given primary attribute.
 
@@ -678,6 +697,8 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         :param collection: Collection instance
         :param array_adapter: Adapter of arrays
         :param varray_adapter: Adapter of varrays
+        :param for_deletion: taken for the common signature of the adapters and not used: the server reads the
+          metadata its own way
         :returns: matching Array or VArray, or ``None`` if nothing was found
         :raises DekerFilterError: if the attributes are not exactly the primary attributes of the schema
         :raises DekerServerError: if the server answered anything but 200 or 404
@@ -719,6 +740,8 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         collection: "Collection",
         array_adapter: "BaseArrayAdapter",
         varray_adapter: Optional["BaseVArrayAdapter"],
+        *,
+        for_deletion: bool = False,
     ) -> ArrayT | None:
         """Get an array/varray by given ID.
 
@@ -726,6 +749,8 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         :param collection: Deker's collection instance
         :param array_adapter: Array adapter
         :param varray_adapter: Varray adapter
+        :param for_deletion: taken for the common signature of the adapters and not used: the server reads the
+          metadata its own way
         :returns: the array, or ``None`` if the server has none with the id
         :raises FilteringByIdInClusterIsForbidden: in cluster mode for a schema with primary attributes: the node
           of an array is chosen by them, not by the id

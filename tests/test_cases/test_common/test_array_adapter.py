@@ -25,7 +25,9 @@ from httpx import ReadTimeout
 from pytest_httpx import HTTPXMock
 
 from tests.conftest import (
+    CLIENT_TIMEOUTS,
     CLUSTER_MODE,
+    DELETION_TIMEOUTS,
     FIRED_TOKENS,
     array_operation_kwargs,
     cancel_and_answer,
@@ -117,17 +119,25 @@ def test_update_meta_success(
     assert server_array_adapter.update_meta_custom_attributes(array, {}, timeout=Sentinel, token=DefaultToken()) is None
 
 
-@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize(("background", "waits"), DELETION_TIMEOUTS)
+@pytest.mark.parametrize("client_timeout", CLIENT_TIMEOUTS)
 @pytest.mark.parametrize("empty_trash", [False, True])
-def test_delete_sends_the_background_and_no_timeout(
+def test_delete_sends_the_background_and_the_timeout_of_a_deletion(
     array: Array,
     httpx_mock: HTTPXMock,
     server_array_adapter: ServerArrayAdapter,
     mock_status: None,
     background: bool,
+    waits: dict,
+    client_timeout: httpx.Timeout,
     empty_trash: bool,
 ):
-    """The server empties its trash by the background of the request; the service flag stays with the client."""
+    """The server empties its trash by the background of the request; the service flag stays with the client.
+
+    The request waits by the background, whatever timeout the http client has; the client of the fixtures is built
+    for this test alone.
+    """
+    server_array_adapter.client.timeout = client_timeout
     httpx_mock.add_response(url=re.compile(r".*array.*"))
     assert (
         server_array_adapter.delete(array, background=background, _empty_trash=empty_trash, token=DefaultToken())
@@ -136,7 +146,7 @@ def test_delete_sends_the_background_and_no_timeout(
     (sent,) = (r for r in httpx_mock.get_requests() if r.method == "DELETE")
     assert sent.url.path.endswith(f"/array/by-id/{array.id}")
     assert dict(sent.url.params) == {"background": str(background).lower()}
-    assert sent.extensions["timeout"] == server_array_adapter.client.timeout.as_dict()  # the default of the client
+    assert sent.extensions["timeout"] == waits
 
 
 def test_empty_trash_of_the_arrays_sends_nothing(server_array_adapter: ServerArrayAdapter, httpx_mock: HTTPXMock):
@@ -319,25 +329,20 @@ def test_clear_success(
     )
 
 
-def test_delete_all_by_vid(
-    array: Array,
-    httpx_mock: HTTPXMock,
-    server_array_adapter: ServerArrayAdapter,
-    collection: Collection,
+@pytest.mark.parametrize("kind", ["default", "cancelled", "timed-out"])
+def test_delete_all_by_vid_sends_nothing(
+    kind: str, httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, collection: Collection
 ):
-    httpx_mock.add_response(json=[{"id": 2, "primary_attributes": {"vid": 1}}])
-    assert server_array_adapter.delete_all_by_vid("1", collection, token=DefaultToken()) is None
+    """The request of the deletion of the VArray deletes its Arrays on the server: nothing is left to send.
 
+    The token is not looked at, a fired one either: the deletion of the VArray has sent its request before.
+    """
+    token = DefaultToken() if kind == "default" else fired_token(kind)
+    sent = len(httpx_mock.get_requests())
 
-def test_delete_all_by_raises(
-    array: Array,
-    httpx_mock: HTTPXMock,
-    server_array_adapter: ServerArrayAdapter,
-    collection: Collection,
-):
-    httpx_mock.add_response(status_code=500, url=re.compile(r".*array.*"))
-    with pytest.raises(DekerServerError):
-        server_array_adapter.delete_all_by_vid("1", collection, token=DefaultToken())
+    assert server_array_adapter.delete_all_by_vid("v", collection, token=token) is None
+
+    assert httpx_mock.get_requests()[sent:] == []
 
 
 def test_by_primary(
@@ -642,32 +647,6 @@ def test_iter_raises_when_varrays_cannot_be_listed(httpx_mock: HTTPXMock, server
         list(server_varray_adapter)
 
 
-def test_delete_all_by_vid_reports_arrays_that_failed_to_delete(
-    httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, collection: Collection
-):
-    httpx_mock.add_response(
-        method="GET",
-        url=re.compile(r".*/arrays/$"),
-        json=[
-            {"id": "tile-1", "primary_attributes": {"vid": "v"}},
-            {"id": "tile-2", "primary_attributes": {"vid": "v"}},
-            {"id": "other", "primary_attributes": {"vid": "another"}},
-        ],
-    )
-    httpx_mock.add_response(method="DELETE", url=re.compile(r".*/by-id/tile-1$"), status_code=200)
-    httpx_mock.add_response(method="DELETE", url=re.compile(r".*/by-id/tile-2$"), status_code=500)
-    with pytest.raises(DekerServerError, match=r"Failed arrays: \['tile-2'\]"):
-        server_array_adapter.delete_all_by_vid("v", collection, token=DefaultToken())
-
-
-def test_delete_all_by_vid_fails_when_arrays_cannot_be_listed(
-    httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, collection: Collection
-):
-    httpx_mock.add_response(method="GET", url=re.compile(r".*/arrays/$"), status_code=500)
-    with pytest.raises(DekerServerError, match="list of the arrays"):
-        server_array_adapter.delete_all_by_vid("v", collection, token=DefaultToken())
-
-
 @pytest.mark.parametrize("index_exp", valid_index_params)
 def test_read_data_asks_the_server_for_the_bounds_as_positions(bounds_array: Array, httpx_mock: HTTPXMock, index_exp):
     """The bounds string of the request carries the positions of the subset, and the body streams into its shape.
@@ -934,83 +913,6 @@ def test_a_gateway_timeout_is_the_timeout_error_of_deker(
         getattr(server_array_adapter, method)(array, *args, **write_kwargs(method, timeout=30, token=DefaultToken()))
 
 
-VID_ARRAYS = [
-    {"id": "tile-1", "primary_attributes": {"vid": "v"}},
-    {"id": "tile-2", "primary_attributes": {"vid": "v"}},
-    {"id": "other", "primary_attributes": {"vid": "another"}},
-]
-
-
-def test_delete_all_by_vid_sends_no_timeout_with_the_deletions(
-    httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, collection: Collection
-):
-    """Every Array of the VArray is deleted without a timeout: the deletion waits for nobody."""
-    httpx_mock.add_response(method="GET", url=re.compile(r".*/arrays/$"), json=VID_ARRAYS)
-    httpx_mock.add_response(method="DELETE", url=re.compile(r".*/by-id/.*"))
-
-    server_array_adapter.delete_all_by_vid("v", collection, token=DefaultToken())
-
-    deletions = httpx_mock.get_requests(method="DELETE")
-    assert sorted(request.url.path.rsplit("/", 1)[-1] for request in deletions) == ["tile-1", "tile-2"]
-    assert [dict(request.url.params) for request in deletions] == [{}, {}]
-    assert [request.extensions["timeout"] for request in deletions] == [
-        server_array_adapter.client.timeout.as_dict()
-    ] * 2
-
-
-@pytest.mark.parametrize(("kind", "error"), FIRED_TOKENS)
-def test_delete_all_by_vid_with_a_fired_token_sends_nothing(
-    kind: str,
-    error: type[TokenCancelledError],
-    httpx_mock: HTTPXMock,
-    server_array_adapter: ServerArrayAdapter,
-    collection: Collection,
-):
-    sent = len(httpx_mock.get_requests())
-
-    with pytest.raises(error):
-        server_array_adapter.delete_all_by_vid("v", collection, token=fired_token(kind))
-
-    assert httpx_mock.get_requests()[sent:] == []
-
-
-@pytest.mark.parametrize(
-    ("cancelled_on", "deleted"),
-    [
-        pytest.param("GET", [], id="while-listing-deletes-nothing"),
-        pytest.param("DELETE", ["tile-1", "tile-2"], id="once-deleting-deletes-all"),
-    ],
-)
-def test_delete_all_by_vid_cancelled_on_the_way(
-    cancelled_on: str,
-    deleted: list[str],
-    httpx_mock: HTTPXMock,
-    server_array_adapter: ServerArrayAdapter,
-    collection: Collection,
-):
-    """Cancelled before the first Array is started, nothing is deleted; after, every Array is deleted."""
-    scope = SimpleToken()
-    listing = json.dumps(VID_ARRAYS).encode()
-    if cancelled_on == "GET":
-        httpx_mock.add_callback(partial(cancel_and_answer, scope, 200, listing), url=re.compile(r".*/arrays/$"))
-    else:
-        httpx_mock.add_response(method="GET", url=re.compile(r".*/arrays/$"), json=VID_ARRAYS)
-        httpx_mock.add_callback(partial(cancel_and_answer, scope, 200, b""), url=re.compile(r".*/by-id/tile-1$"))
-        httpx_mock.add_response(method="DELETE", url=re.compile(r".*/by-id/tile-2$"))
-    with cancellation_scope(scope):
-        token = write_token()
-
-    if deleted:
-        server_array_adapter.delete_all_by_vid("v", collection, token=token)
-    else:
-        with pytest.raises(TokenCancelledError):
-            server_array_adapter.delete_all_by_vid("v", collection, token=token)
-
-    assert scope.cancelled
-    paths = sorted(request.url.path.rsplit("/", 1)[-1] for request in httpx_mock.get_requests(method="DELETE"))
-    assert paths == deleted
-
-
 @pytest.mark.parametrize("background", [False, True])
 @pytest.mark.parametrize("empty_trash", [False, True])
 @pytest.mark.parametrize(
@@ -1084,3 +986,61 @@ def test_clear_reads_the_answer_by_the_common_rules(
         assert raised.value.retry_after == 7
     if status == 504:
         assert message in str(raised.value)
+
+
+def same_requests(httpx_mock: HTTPXMock) -> bool:
+    """Tell that the two last requests, the two lookups of the test, are the same; a ping of the mode comes before.
+
+    :param httpx_mock: the mock of the server
+    :returns: ``True`` if the method, the url and the body of both requests match
+    """
+    *_, first, second = httpx_mock.get_requests()
+    return (first.method, first.url, first.content) == (second.method, second.url, second.content)
+
+
+class TestLookupForTheDeletion:
+    """``for_deletion`` is taken for the common signature of the adapters and not used: the request is the same."""
+
+    @pytest.mark.parametrize("for_deletion", [True, False])
+    def test_by_id(
+        self,
+        array: Array,
+        httpx_mock: HTTPXMock,
+        server_array_adapter: ServerArrayAdapter,
+        collection: Collection,
+        for_deletion: bool,
+    ):
+        for _ in range(2):
+            httpx_mock.add_response(json=array.as_dict, url=re.compile(r".*array.*"))
+        adapter = server_array_adapter
+        found = adapter.get_by_id("id", collection, adapter, None, for_deletion=for_deletion)
+        assert found.as_dict == adapter.get_by_id("id", collection, adapter, None).as_dict == array.as_dict
+        assert same_requests(httpx_mock)
+
+    @pytest.mark.parametrize("for_deletion", [True, False])
+    def test_by_primary_attributes(
+        self,
+        httpx_mock: HTTPXMock,
+        server_array_adapter: ServerArrayAdapter,
+        collection_with_tuple_and_custom_attributes: Collection,
+        for_deletion: bool,
+    ):
+        collection = collection_with_tuple_and_custom_attributes
+        for _ in range(2):
+            httpx_mock.add_response(status_code=404, url=re.compile(r".*/by-primary/.*"))
+        adapter = server_array_adapter
+        arguments = ({"pos": [1, 2]}, collection.array_schema, collection, adapter, None)
+        assert adapter.get_by_primary_attributes(*arguments, for_deletion=for_deletion) is None
+        assert adapter.get_by_primary_attributes(*arguments) is None
+        assert same_requests(httpx_mock)
+
+    @pytest.mark.parametrize("for_deletion", [True, False])
+    def test_filter_of_the_collection(
+        self, array: Array, httpx_mock: HTTPXMock, collection: Collection, for_deletion: bool
+    ):
+        """The filter of DEKER passes the flag on to the lookup of the adapter."""
+        for _ in range(2):
+            httpx_mock.add_response(json=array.as_dict, url=re.compile(r".*array.*"))
+        found = collection.arrays.filter({"id": array.id}, for_deletion=for_deletion).first()
+        assert found.as_dict == collection.arrays.filter({"id": array.id}).first().as_dict == array.as_dict
+        assert same_requests(httpx_mock)

@@ -13,7 +13,14 @@ from deker_tools.cancel import TokenCancelledError, cancellation_scope, write_to
 from deker_tools.typings import Sentinel, SentinelType
 from pytest_httpx import HTTPXMock
 
-from tests.conftest import FIRED_TOKENS, cancel_and_answer, fired_token, operation_kwargs
+from tests.conftest import (
+    CLIENT_TIMEOUTS,
+    DELETION_TIMEOUTS,
+    FIRED_TOKENS,
+    cancel_and_answer,
+    fired_token,
+    operation_kwargs,
+)
 
 from deker_server_adapters.collection_adapter import ServerCollectionAdapter
 from deker_server_adapters.errors import DekerClusterError, DekerServerError
@@ -205,19 +212,27 @@ def collection_requests(httpx_mock: HTTPXMock) -> list[httpx.Request]:
 
 
 @pytest.mark.parametrize(("method", "http_method", "suffix"), [("delete", "DELETE", ""), ("clear", "PUT", "/arrays")])
-@pytest.mark.parametrize("background", [False, True])
+@pytest.mark.parametrize(("background", "waits"), DELETION_TIMEOUTS)
+@pytest.mark.parametrize("client_timeout", CLIENT_TIMEOUTS)
 @pytest.mark.parametrize("empty_trash", [False, True])
-def test_delete_and_clear_send_the_background_and_no_timeout(
+def test_delete_and_clear_send_the_background_and_the_timeout_of_a_deletion(
     method: str,
     http_method: str,
     suffix: str,
     background: bool,
+    waits: dict,
+    client_timeout: httpx.Timeout,
     empty_trash: bool,
     collection_adapter: ServerCollectionAdapter,
     collection: Collection,
     httpx_mock: HTTPXMock,
 ):
-    """The server empties its trash by the background of the request, once: the service flag stays with the client."""
+    """The server empties its trash by the background of the request, once: the service flag stays with the client.
+
+    The request waits by the background, whatever timeout the http client has; the client of the fixtures is built
+    for this test alone.
+    """
+    collection_adapter.client.timeout = client_timeout
     httpx_mock.add_response(url=re.compile(r".*/v1/collection.*"))
     assert (
         getattr(collection_adapter, method)(
@@ -229,7 +244,7 @@ def test_delete_and_clear_send_the_background_and_no_timeout(
     assert sent.method == http_method
     assert sent.url.path == f"/v1/collection/{collection.name}{suffix}"
     assert dict(sent.url.params) == {"background": str(background).lower()}
-    assert sent.extensions["timeout"] == collection_adapter.client.timeout.as_dict()  # the default of the client
+    assert sent.extensions["timeout"] == waits
     assert [request for request in httpx_mock.get_requests() if "/trash" in request.url.path] == []
 
 
@@ -307,16 +322,24 @@ def test_a_write_cancelled_from_outside(
     assert len(collection_requests(httpx_mock)) == sent
 
 
-@pytest.mark.parametrize("background", [True, False])
+@pytest.mark.parametrize(("background", "waits"), DELETION_TIMEOUTS)
+@pytest.mark.parametrize("client_timeout", CLIENT_TIMEOUTS)
 def test_empty_trash_sends_the_deletion_of_the_trash(
-    collection_adapter: ServerCollectionAdapter, httpx_mock: HTTPXMock, background: bool
+    collection_adapter: ServerCollectionAdapter,
+    httpx_mock: HTTPXMock,
+    background: bool,
+    waits: dict,
+    client_timeout: httpx.Timeout,
 ):
+    """The request waits by the background, whatever timeout the http client has: as a deletion does."""
+    collection_adapter.client.timeout = client_timeout
     httpx_mock.add_response(method="DELETE", url=re.compile(r".*/v1/trash.*"), status_code=200)
     assert collection_adapter.empty_trash(background=background) is None
     (request,) = httpx_mock.get_requests()
     assert request.method == "DELETE"
     assert request.url.path == "/v1/trash"
     assert dict(request.url.params) == {"background": str(background).lower()}
+    assert request.extensions["timeout"] == waits
 
 
 def test_empty_trash_500_is_a_server_error_with_the_text_of_the_server(
