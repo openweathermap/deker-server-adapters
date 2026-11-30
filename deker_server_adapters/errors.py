@@ -1,8 +1,24 @@
-from json import JSONDecodeError
+from typing import Any
 
 from deker.errors import DekerBaseApplicationError
 from deker_tools.typings import Sentinel, SentinelType, is_sentinel
 from httpx import Response, ResponseNotRead
+
+
+def server_body(response: Response) -> dict[str, Any]:
+    """Parse the JSON object of a response of the server, never failing on the body.
+
+    The adapters and the http client read the fields of an answer of the server with it: the ``message``, the
+    ``parameters``, the ``class`` of an error, the cluster config.
+
+    :param response: the response
+    :returns: the object; empty when the body is not JSON, not UTF-8, or not a JSON object
+    """
+    try:
+        body = response.json()
+    except ValueError:  # JSONDecodeError and UnicodeDecodeError are both ValueError
+        return {}
+    return body if isinstance(body, dict) else {}
 
 
 class DekerServerError(DekerBaseApplicationError):
@@ -29,7 +45,7 @@ class DekerServerError(DekerBaseApplicationError):
             status = response.status_code
             try:
                 server_message = response.json()
-            except JSONDecodeError:
+            except ValueError:  # not JSON or not UTF-8: JSONDecodeError and UnicodeDecodeError are both ValueError
                 suffix = "..." if len(response.content) > self.MAX_ERROR_TEXT_SIZE else ""
                 server_message = f"{response.content[: self.MAX_ERROR_TEXT_SIZE]!r}{suffix}"
             except ResponseNotRead:

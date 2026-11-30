@@ -17,13 +17,16 @@ from deker.arrays import VArray
 from deker.collection import Collection
 from deker.ctx import CTX
 from deker.errors import (
+    DekerArrayAlreadyExistsError,
     DekerArrayTypeError,
+    DekerAttributesError,
     DekerCancelledError,
     DekerLockError,
     DekerTimeoutError,
     DekerValidationError,
     DekerVSubsetError,
 )
+from deker.tools.decorators import NOT_EXISTING_ERRORS
 from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
 from deker_tools.cancel import TokenCancelledError, cancellation_scope, write_token
 from deker_tools.slices import slices_to_str
@@ -31,10 +34,17 @@ from deker_tools.typings import Sentinel, SentinelType
 from pytest_httpx import HTTPXMock
 
 from tests.conftest import (
+    BROKEN_BODY_TEXT,
+    BROKEN_LISTS_OF_SUCCESS,
+    BROKEN_OBJECTS_OF_SUCCESS,
     CLIENT_TIMEOUTS,
     CLUSTER_MODE,
     DELETION_TIMEOUTS,
     FIRED_TOKENS,
+    NOT_FOUND_ANSWERS,
+    NOT_FOUND_MESSAGE,
+    REFUSED_ANSWERS,
+    REFUSED_MESSAGE,
     array_operation_kwargs,
     cancel_and_answer,
     fired_token,
@@ -266,9 +276,15 @@ def test_update_rejects_invalid_data_before_any_request(
     assert not [request for request in httpx_mock.get_requests() if request.method == "PUT"]
 
 
+def varray_requests(httpx_mock: HTTPXMock) -> list[httpx.Request]:
+    """The requests of the VArray routes: the ping of the factory and the status checks of a rebalancing left out."""
+    return [r for r in httpx_mock.get_requests() if "/varray" in r.url.path and not r.url.path.endswith("/status")]
+
+
 def test_clear_success(
     varray: VArray, httpx_mock: HTTPXMock, server_varray_adapter: ServerVarrayAdapter, mock_status: None
 ):
+    """The server clears a region by the body ``[]`` only; empty bytes would be data of the wrong shape, 400."""
     httpx_mock.add_response(url=re.compile(r".*varray.*"))
     assert (
         server_varray_adapter.clear(
@@ -276,6 +292,9 @@ def test_clear_success(
         )
         is None
     )
+    (sent,) = (request for request in varray_requests(httpx_mock) if request.method == "PUT")
+    assert sent.content == b"[]"
+    assert sent.headers["Content-Type"] == "application/octet-stream"
 
 
 def test_iter_success(
@@ -458,6 +477,155 @@ def test_unavailable_raises_the_cluster_error_with_the_delay(
     assert message in caplog.text
 
 
+@pytest.mark.parametrize(("method", "args"), [*(held for held in HELD_METHODS if held[0] != "delete"), ("create", ())])
+@pytest.mark.parametrize(("status", "answer", "error"), NOT_FOUND_ANSWERS)
+def test_a_missing_varray_raises_the_not_exists_error_of_deker(
+    method: str,
+    args: tuple,
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    server_varray_adapter: ServerVarrayAdapter,
+    httpx_mock: HTTPXMock,
+    varray: VArray,
+    request: pytest.FixtureRequest,
+    mode: str,
+):
+    """A 404 naming the collection in its ``parameters`` is DekerCollectionNotExistsError, one naming only the VArray
+    is DekerInstanceNotExistsError, both with the message of the server, as a VArray of a deleted collection and a
+    missing VArray raise locally; any other answer is DekerServerError, as before. The deletion is not here: see
+    ``test_a_second_deletion_is_not_an_error``."""
+    if mode == CLUSTER_MODE and method in STATUS_CHECKING_METHODS:
+        request.getfixturevalue("mocked_filestatus_check_unmoved")
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*varray.*"), **answer)
+    with pytest.raises(error) as raised:
+        getattr(server_varray_adapter, method)(varray, *args, **array_operation_kwargs(method))
+    assert type(raised.value) is error
+    assert raised.value.__context__ is None
+    if error in NOT_EXISTING_ERRORS:
+        assert str(raised.value).endswith(f": {NOT_FOUND_MESSAGE}")
+
+
+@pytest.mark.parametrize(("status", "answer", "error"), NOT_FOUND_ANSWERS)
+def test_a_second_deletion_is_not_an_error(
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    server_varray_adapter: ServerVarrayAdapter,
+    httpx_mock: HTTPXMock,
+    varray: VArray,
+):
+    """As locally, the deletion of a VArray deleted already, or of a VArray of a deleted collection, returns ``None``:
+    a 404 naming the collection or the VArray in its ``parameters``; any other answer raises as before."""
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*varray.*"), **answer)
+    if error in NOT_EXISTING_ERRORS:
+        assert server_varray_adapter.delete(varray, **array_operation_kwargs("delete")) is None
+        assert len(httpx_mock.get_requests(method="DELETE")) == 1
+    else:
+        with pytest.raises(error) as raised:
+            server_varray_adapter.delete(varray, **array_operation_kwargs("delete"))
+        assert type(raised.value) is error
+        assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "doing"),
+    [
+        pytest.param("create", (), "Couldn't create the varray", id="create"),
+        pytest.param("update_meta_custom_attributes", ({"foo": "bar"},), "Couldn't update attributes", id="attributes"),
+    ],
+)
+@pytest.mark.parametrize(("status", "answer", "error", "dictionaries"), REFUSED_ANSWERS)
+def test_a_refused_varray_raises_the_error_of_deker_the_server_names(
+    method: str,
+    args: tuple,
+    doing: str,
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    dictionaries: tuple[str, ...],
+    server_varray_adapter: ServerVarrayAdapter,
+    httpx_mock: HTTPXMock,
+    varray: VArray,
+):
+    """A 400 whose ``class`` is DekerArrayAlreadyExistsError or DekerAttributesError raises that error of deker with
+    what the adapter was doing and the message of the server, as locally; DekerAttributesError names the dictionaries
+    the ``parameters`` give. Any other answer is DekerServerError."""
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*varray.*"), **answer)
+    with pytest.raises(error) as raised:
+        getattr(server_varray_adapter, method)(varray, *args, **array_operation_kwargs(method))
+    assert type(raised.value) is error
+    assert raised.value.__context__ is None
+    if error is DekerServerError:
+        assert str(raised.value).startswith(f"{doing} \nResponse: status={status}, message=")
+    else:
+        assert str(raised.value) == f"{doing}: {REFUSED_MESSAGE}"
+    if error is DekerAttributesError:
+        assert raised.value.dictionaries == dictionaries
+    if error is DekerArrayAlreadyExistsError:
+        assert isinstance(raised.value, DekerValidationError)
+
+
+def read_by(lookup: str, adapter: ServerVarrayAdapter, varray: VArray, collection: Collection, primary: dict) -> None:
+    """Read the VArray the way the lookup says: its metadata, by its id, by its primary attributes, or its id only."""
+    if lookup == "read-meta":
+        adapter.read_meta(varray)
+    elif lookup == "by-id":
+        adapter.get_by_id("id", collection, adapter, None)
+    elif lookup == "by-primary":
+        adapter.get_by_primary_attributes(primary, collection.varray_schema, collection, adapter, None)
+    else:
+        adapter.get_id_by_primary_attributes(primary, collection.varray_schema)
+
+
+@pytest.mark.parametrize(
+    ("lookup", "doing"),
+    [
+        pytest.param("read-meta", "Couldn't fetch an array", id="read-meta"),
+        pytest.param("by-id", "Couldn't fetch an array", id="by-id"),
+        pytest.param("by-primary", "Couldn't fetch an array", id="by-primary"),
+        pytest.param("id-by-primary", "Couldn't fetch array", id="id-by-primary"),
+    ],
+)
+@pytest.mark.parametrize(("body", "shown"), BROKEN_OBJECTS_OF_SUCCESS)
+def test_a_broken_body_of_a_found_varray_is_the_server_error(
+    lookup: str,
+    doing: str,
+    body: bytes,
+    shown: str,
+    server_varray_adapter: ServerVarrayAdapter,
+    httpx_mock: HTTPXMock,
+    varray: VArray,
+    varray_collection: Collection,
+    varray_collection_with_primary_attributes: Collection,
+    primary_attributes: dict,
+):
+    """A 200 whose body is not the JSON object of the VArray is DekerServerError with what the adapter was doing and
+    the body, raised without a chained error; it was an error of the parser of Python."""
+    httpx_mock.add_response(status_code=200, url=re.compile(r".*/by-(id|primary)/.*"), content=body)
+    found_in = varray_collection if lookup in ("read-meta", "by-id") else varray_collection_with_primary_attributes
+    with pytest.raises(DekerServerError) as raised:
+        read_by(lookup, server_varray_adapter, varray, found_in, primary_attributes)
+    assert type(raised.value) is DekerServerError
+    assert raised.value.__context__ is None
+    assert str(raised.value) == f"{doing}: {BROKEN_BODY_TEXT} \nResponse: status=200, message={shown}"
+
+
+@pytest.mark.parametrize(("body", "shown"), BROKEN_LISTS_OF_SUCCESS)
+def test_a_broken_list_of_the_varrays_is_the_server_error(
+    body: bytes, shown: str, server_varray_adapter: ServerVarrayAdapter, httpx_mock: HTTPXMock
+):
+    """A 200 whose body is not the JSON list of the metadata is DekerServerError, raised without a chained error."""
+    httpx_mock.add_response(status_code=200, url=re.compile(r".*/varrays$"), content=body)
+    with pytest.raises(DekerServerError) as raised:
+        list(server_varray_adapter)
+    assert type(raised.value) is DekerServerError
+    assert raised.value.__context__ is None
+    assert (
+        str(raised.value) == f"Couldn't get list of arrays: {BROKEN_BODY_TEXT} \nResponse: status=200, message={shown}"
+    )
+
+
 # The operations of the VArray adapter: the method, its arguments after the VArray, the status and the body of the
 # answer of the server on success, and the setting of the client the timeout of the request defaults to.
 TIMED_CALLS = [
@@ -477,11 +645,6 @@ def expect_status_check(method: str, mode: str, request: pytest.FixtureRequest) 
     """Mock the status check a data request of a rebalancing cluster makes first; the others make none."""
     if mode == CLUSTER_MODE and method in STATUS_CHECKING_METHODS:
         request.getfixturevalue("mocked_filestatus_check_unmoved")
-
-
-def varray_requests(httpx_mock: HTTPXMock) -> list[httpx.Request]:
-    """The requests of the VArray routes: the ping of the factory and the status checks of a rebalancing left out."""
-    return [r for r in httpx_mock.get_requests() if "/varray" in r.url.path and not r.url.path.endswith("/status")]
 
 
 @pytest.mark.parametrize(
@@ -506,7 +669,7 @@ def test_the_timeout_of_the_call_goes_to_the_server(
     mode: str,
     request: pytest.FixtureRequest,
 ):
-    """A given timeout is the query parameter; the http client waits for it, or for the setting, and 5 s more."""
+    """A given timeout is the query parameter; the http client waits for it, or for the setting, and 7 s more."""
     expect_status_check(method, mode, request)
     httpx_mock.add_response(url=re.compile(r".*/varray.*"), status_code=status, content=body)
 
@@ -514,7 +677,7 @@ def test_the_timeout_of_the_call_goes_to_the_server(
 
     [sent] = varray_requests(httpx_mock)
     assert sent.url.params.get("timeout") == parameter
-    seconds = 35 if timeout == 30 else getattr(ctx.config, setting) + 5
+    seconds = 37 if timeout == 30 else getattr(ctx.config, setting) + 7
     assert sent.extensions["timeout"] == httpx.Timeout(seconds).as_dict()
 
 

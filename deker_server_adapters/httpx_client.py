@@ -16,7 +16,7 @@ from httpx import (
 from httpx._client import UseClientDefault
 from httpx._types import AuthTypes
 
-from deker_server_adapters.cluster_config import apply_config
+from deker_server_adapters.cluster_config import apply_config_of
 from deker_server_adapters.consts import (
     CONTENT_TOO_LARGE,
     EXCEPTION_CLASS_PARAM_NAME,
@@ -35,6 +35,7 @@ from deker_server_adapters.errors import (
     DekerDataPointsLimitError,
     DekerRateLimitError,
     InvalidConfigHash,
+    server_body,
 )
 
 logger = getLogger(__name__)
@@ -146,12 +147,13 @@ class HttpxClient(Client):
         :param \**kwargs: keyword arguments to request
         :returns: server response
         :raises InvalidConfigHash: if the cluster config changed and the request is not to be retried
+        :raises DekerClusterError: if a 412 or a 421 does not carry a complete cluster config
         :raises DekerRateLimitError: if the server answered 429
         :raises DekerDataPointsLimitError: if the server refused the request as too large
         """
         response = self._send(*args, stream=stream, **kwargs)
         if response.status_code == PRECONDITION_FAILED:
-            apply_config(response.json(), self.ctx)
+            apply_config_of(response, self.ctx)
             if LAST_MODIFIED_HEADER in response.headers:
                 self.headers.update({LAST_MODIFIED_HEADER: response.headers[LAST_MODIFIED_HEADER]})
             if retry_on_hash_failure:
@@ -163,12 +165,12 @@ class HttpxClient(Client):
             rate_limit_err(response=response, message=RATE_ERROR_MESSAGE, class_=DekerRateLimitError)
         elif (
             response.status_code == CONTENT_TOO_LARGE
-            and response.json().get(EXCEPTION_CLASS_PARAM_NAME) != DekerMemoryError.__name__
+            and server_body(response).get(EXCEPTION_CLASS_PARAM_NAME) != DekerMemoryError.__name__
         ):
             rate_limit_err(response=response, message=TOO_LARGE_ERROR_MESSAGE, class_=DekerDataPointsLimitError)
 
         if response.status_code == NON_LEADER_WRITE:
-            apply_config(response.json(), self.ctx)
+            apply_config_of(response, self.ctx)
             return self._send(*args, stream=stream, **kwargs)
 
         return response

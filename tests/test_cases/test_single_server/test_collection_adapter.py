@@ -95,9 +95,21 @@ def test_collection_delete_raises_not_found(
     httpx_mock: HTTPXMock,
     collection: Collection,
 ):
+    """A 404 that does not name the collection in its ``parameters`` is still DekerCollectionNotExistsError."""
     httpx_mock.add_response(status_code=404)
-    with pytest.raises(DekerCollectionNotExistsError):
+    with pytest.raises(DekerCollectionNotExistsError) as raised:
         collection_adapter.delete(collection=collection, **operation_kwargs("delete"))
+    assert str(raised.value) == "Collection wasn't deleted: "
+
+
+def test_collection_delete_of_a_deleted_collection_is_not_an_error(
+    collection_adapter: ServerCollectionAdapter,
+    httpx_mock: HTTPXMock,
+    collection: Collection,
+):
+    """As locally, a second deletion returns ``None``: the 404 of the server names the missing collection."""
+    httpx_mock.add_response(status_code=404, json={"code": 404, "message": "m", "parameters": ["collection_name"]})
+    assert collection_adapter.delete(collection=collection, **operation_kwargs("delete")) is None
 
 
 def test_collection_read_success(

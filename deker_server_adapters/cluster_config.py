@@ -1,6 +1,5 @@
 from dataclasses import dataclass, field
 from functools import cached_property
-from json import JSONDecodeError
 from logging import getLogger
 
 from cantok import DefaultToken
@@ -8,6 +7,7 @@ from deker.ctx import CTX
 from deker.uri import Uri
 from deker_tools.hash_ring import HashRing
 from deker_tools.typings import Sentinel
+from httpx import Response
 
 from deker_server_adapters.consts import (
     LAST_MODIFIED_HEADER,
@@ -16,7 +16,7 @@ from deker_server_adapters.consts import (
     TIMEOUT_LIMITS,
     TIMEOUTS_KEY,
 )
-from deker_server_adapters.errors import DekerClusterError, DekerServerError
+from deker_server_adapters.errors import DekerClusterError, DekerServerError, server_body
 from deker_server_adapters.utils.requests import make_request
 from deker_server_adapters.utils.version import get_api_version
 
@@ -152,6 +152,23 @@ def apply_config(config_dict: dict, ctx: CTX) -> None:
         ctx.extra["hash_ring_target"] = HashRing(config.target)
 
 
+def apply_config_of(response: Response, ctx: CTX) -> None:
+    """Apply the cluster config the body of a response of the server carries: the ping, a 412 or a 421.
+
+    Nothing is applied when the body is not a complete cluster config: the config of the client stays.
+
+    :param response: the response with the config
+    :param ctx: Application context
+    :raises DekerClusterError: if the body is not a complete cluster config, or the leader is not among the raft nodes
+    """
+    try:
+        apply_config(server_body(response), ctx)
+    except (KeyError, TypeError):  # a key of the config or of a node is missing, a value is of another kind
+        raise DekerClusterError(
+            response, "Server responded with wrong config. It is not a complete cluster config"
+        ) from None
+
+
 def apply_timeouts(config_dict: dict, ctx: CTX) -> None:
     """Make the timeouts the server reported at the ping the settings of the client.
 
@@ -194,7 +211,8 @@ def request_and_apply_config(ctx: CTX) -> None:
     :raises DekerServerError: if no server answered the ping, or the answer was not 200; the error names every server
         that did not answer with the reason; the http client is closed then. Also if the server reported invalid
         timeouts
-    :raises DekerClusterError: if the config of a cluster uri is not a cluster config, or the config is not a json
+    :raises DekerClusterError: if the config of a cluster uri is not a cluster config, or the config is not a json;
+        if the server says it is a cluster and its answer has no ``last-modified`` header or no complete cluster config
     """
     httpx_client = ctx.extra["httpx_client"]
     url = f"{get_api_version()}/ping"
@@ -214,15 +232,18 @@ def request_and_apply_config(ctx: CTX) -> None:
         )
 
     try:
-        config = response.json()
-        if isinstance(config, dict):
-            apply_timeouts(config, ctx)
-        if is_config_in_cluster_mode(config, ctx):
-            # Set hash of config
-            httpx_client.headers.update({LAST_MODIFIED_HEADER: response.headers[LAST_MODIFIED_HEADER]})
-            apply_config(config, ctx)
-    except KeyError:
-        raise DekerClusterError(response, f"No {LAST_MODIFIED_HEADER} header found in response.")
-    except JSONDecodeError:
+        body = response.json()
+    except ValueError:  # not JSON or not UTF-8: JSONDecodeError and UnicodeDecodeError are both ValueError
         if ctx.uri.servers:
-            raise DekerClusterError(response, "Server responded with wrong config. Couldn't parse json")
+            raise DekerClusterError(response, "Server responded with wrong config. Couldn't parse json") from None
+        return
+    config = body if isinstance(body, dict) else None  # JSON that is not an object is no config
+    if config is not None:
+        apply_timeouts(config, ctx)
+    if not is_config_in_cluster_mode(config, ctx):
+        return
+    if LAST_MODIFIED_HEADER not in response.headers:
+        raise DekerClusterError(response, f"No {LAST_MODIFIED_HEADER} header found in response.")
+    # Set hash of config
+    httpx_client.headers.update({LAST_MODIFIED_HEADER: response.headers[LAST_MODIFIED_HEADER]})
+    apply_config_of(response, ctx)

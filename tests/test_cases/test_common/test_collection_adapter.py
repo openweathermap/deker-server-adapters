@@ -14,9 +14,13 @@ from deker_tools.typings import Sentinel, SentinelType
 from pytest_httpx import HTTPXMock
 
 from tests.conftest import (
+    BROKEN_BODY_TEXT,
+    BROKEN_LISTS_OF_SUCCESS,
+    BROKEN_OBJECTS_OF_SUCCESS,
     CLIENT_TIMEOUTS,
     DELETION_TIMEOUTS,
     FIRED_TOKENS,
+    NOT_FOUND_ANSWERS_404,
     cancel_and_answer,
     fired_token,
     operation_kwargs,
@@ -64,6 +68,33 @@ def test_collection_create_raises_already_exits(
         collection_adapter.create(collection, timeout=Sentinel, token=DefaultToken())
 
 
+@pytest.mark.parametrize(
+    ("answer", "error"),
+    [
+        pytest.param({"json": {"parameters": ["collection_name"]}}, DekerCollectionAlreadyExistsError, id="the-name"),
+        pytest.param({"json": {"parameters": ["schema"]}}, DekerServerError, id="other-parameter"),
+        pytest.param({"json": {"code": 400}}, DekerServerError, id="no-parameters"),
+        pytest.param({"json": ["collection_name"]}, DekerServerError, id="a-json-list"),
+        pytest.param({"text": "collection_name"}, DekerServerError, id="not-json"),
+        pytest.param({"content": b"\x80collection_name"}, DekerServerError, id="not-utf-8"),
+        pytest.param({"content": b""}, DekerServerError, id="empty"),
+    ],
+)
+def test_collection_create_400_is_a_taken_name_only_when_the_parameters_name_it(
+    answer: dict,
+    error: type[Exception],
+    collection_adapter: ServerCollectionAdapter,
+    httpx_mock: HTTPXMock,
+    collection: Collection,
+):
+    """A 400 naming ``collection_name`` in its ``parameters`` is a taken name; any other 400, whatever its body, is
+    DekerServerError."""
+    httpx_mock.add_response(status_code=400, **answer)
+    with pytest.raises(error) as raised:
+        collection_adapter.create(collection, timeout=Sentinel, token=DefaultToken())
+    assert type(raised.value) is error
+
+
 def test_collection_delete_success(
     collection_adapter: ServerCollectionAdapter,
     httpx_mock: HTTPXMock,
@@ -78,9 +109,12 @@ def test_collection_delete_raises_not_found(
     httpx_mock: HTTPXMock,
     collection: Collection,
 ):
+    """A 404 that does not name the collection in its ``parameters`` is still DekerCollectionNotExistsError: only the
+    404 of the server for a missing collection makes the deletion a success."""
     httpx_mock.add_response(status_code=404)
-    with pytest.raises(DekerCollectionNotExistsError):
+    with pytest.raises(DekerCollectionNotExistsError) as raised:
         collection_adapter.delete(collection=collection, **operation_kwargs("delete"))
+    assert str(raised.value) == "Collection wasn't deleted: "
 
 
 def test_collection_read_success(
@@ -97,9 +131,10 @@ def test_collection_read_raises_not_found(
     httpx_mock: HTTPXMock,
     collection: Collection,
 ):
-    httpx_mock.add_response(status_code=404)
-    with pytest.raises(DekerCollectionNotExistsError):
+    httpx_mock.add_response(status_code=404, json={"code": 404, "message": "Collection test not found"})
+    with pytest.raises(DekerCollectionNotExistsError) as raised:
         collection_adapter.read(collection.name)
+    assert str(raised.value) == f"Couldn't get the collection name='{collection.name}': Collection test not found"
 
 
 def test_collection_clear_success(
@@ -116,9 +151,96 @@ def test_collection_clear_raises_not_found(
     httpx_mock: HTTPXMock,
     collection: Collection,
 ):
-    httpx_mock.add_response(status_code=404)
-    with pytest.raises(DekerCollectionNotExistsError):
+    httpx_mock.add_response(status_code=404, json={"code": 404, "message": "Collection test not found"})
+    with pytest.raises(DekerCollectionNotExistsError) as raised:
         collection_adapter.clear(collection, **operation_kwargs("clear"))
+    assert str(raised.value) == f"Couldn't clear the collection {collection.name}: Collection test not found"
+
+
+def text_of_the_server(answer: dict) -> str:
+    """The text of the server the error of a 404 carries: the ``message`` of a JSON object, else the whole body."""
+    if isinstance(answer.get("json"), dict):
+        return str(answer["json"]["message"])
+    return httpx.Response(404, **answer).text
+
+
+@pytest.mark.parametrize(
+    ("method", "doing"),
+    [("read", "Couldn't get the collection name='{}'"), ("clear", "Couldn't clear the collection {}")],
+)
+@pytest.mark.parametrize(("status", "answer", "error"), NOT_FOUND_ANSWERS_404)
+def test_a_missing_collection_raises_the_not_exists_error_whatever_the_parameters(
+    method: str,
+    doing: str,
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    collection_adapter: ServerCollectionAdapter,
+    collection: Collection,
+    httpx_mock: HTTPXMock,
+):
+    """A 404 of a route of the collection is DekerCollectionNotExistsError, whatever its ``parameters`` name, with
+    what the adapter was doing and the text of the server, as the operations of the arrays say it. The deletion is not
+    here: see ``test_a_second_deletion_of_a_collection_is_not_an_error``."""
+    httpx_mock.add_response(status_code=status, **answer)
+    target = collection.name if method == "read" else collection
+    with pytest.raises(DekerCollectionNotExistsError) as raised:
+        getattr(collection_adapter, method)(target, **operation_kwargs(method))
+    assert str(raised.value) == f"{doing.format(collection.name)}: {text_of_the_server(answer)}"
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize(("status", "answer", "error"), NOT_FOUND_ANSWERS_404)
+def test_a_second_deletion_of_a_collection_is_not_an_error(
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    collection_adapter: ServerCollectionAdapter,
+    collection: Collection,
+    httpx_mock: HTTPXMock,
+):
+    """As locally, the deletion of a collection deleted already returns ``None``: the 404 of the server names the
+    collection in its ``parameters``; any other 404 is DekerCollectionNotExistsError, as before."""
+    httpx_mock.add_response(status_code=status, **answer)
+    if error is DekerCollectionNotExistsError:
+        assert collection_adapter.delete(collection, **operation_kwargs("delete")) is None
+        assert len(httpx_mock.get_requests(method="DELETE")) == 1
+    else:
+        with pytest.raises(DekerCollectionNotExistsError) as raised:
+            collection_adapter.delete(collection, **operation_kwargs("delete"))
+        assert str(raised.value) == f"Collection wasn't deleted: {text_of_the_server(answer)}"
+        assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize(("body", "shown"), BROKEN_OBJECTS_OF_SUCCESS)
+def test_a_broken_body_of_a_collection_is_the_server_error(
+    body: bytes, shown: str, collection_adapter: ServerCollectionAdapter, collection: Collection, httpx_mock: HTTPXMock
+):
+    """A 200 whose body is not the JSON object of the collection is DekerServerError, raised without a chained error."""
+    httpx_mock.add_response(status_code=200, content=body)
+    with pytest.raises(DekerServerError) as raised:
+        collection_adapter.read(collection.name)
+    assert type(raised.value) is DekerServerError
+    assert raised.value.__context__ is None
+    assert str(raised.value) == (
+        f"Couldn't get the collection name='{collection.name}': {BROKEN_BODY_TEXT} \nResponse: status=200, "
+        f"message={shown}"
+    )
+
+
+@pytest.mark.parametrize(("body", "shown"), BROKEN_LISTS_OF_SUCCESS)
+def test_a_broken_list_of_the_collections_is_the_server_error(
+    body: bytes, shown: str, collection_adapter: ServerCollectionAdapter, httpx_mock: HTTPXMock
+):
+    """A 200 whose body is not the JSON list of the collections is DekerServerError, raised without a chained error."""
+    httpx_mock.add_response(url=re.compile(r".*/v1/collections$"), status_code=200, content=body)
+    with pytest.raises(DekerServerError) as raised:
+        list(collection_adapter)
+    assert type(raised.value) is DekerServerError
+    assert raised.value.__context__ is None
+    assert str(raised.value) == (
+        f"Couldn't get list of collections: {BROKEN_BODY_TEXT} \nResponse: status=200, message={shown}"
+    )
 
 
 def test_client_iter_success(
@@ -250,7 +372,7 @@ def test_delete_and_clear_send_the_background_and_the_timeout_of_a_deletion(
 
 @pytest.mark.parametrize(
     ("timeout", "parameter", "seconds"),
-    [pytest.param(30, "30", 35, id="given"), pytest.param(Sentinel, None, 6, id="not-given")],
+    [pytest.param(30, "30", 37, id="given"), pytest.param(Sentinel, None, 8, id="not-given")],
 )
 def test_the_timeout_of_the_creation_goes_to_the_server(
     timeout: int | SentinelType,
@@ -260,7 +382,7 @@ def test_the_timeout_of_the_creation_goes_to_the_server(
     collection: Collection,
     httpx_mock: HTTPXMock,
 ):
-    """A given timeout is the query parameter; the client waits for it, or ``write_lock_timeout`` (1 s), 5 s more."""
+    """A given timeout is the query parameter; the client waits for it, or ``write_lock_timeout`` (1 s), 7 s more."""
     httpx_mock.add_response(url=re.compile(r".*/v1/collection.*"), status_code=201)
 
     collection_adapter.create(collection, timeout=timeout, token=DefaultToken())

@@ -18,6 +18,12 @@ RETRY_AFTER_HEADER = "Retry-After"
 
 # Name of the parameter in the server response
 COLLECTION_NAME_PARAM = "collection_name"
+# the parameters a 404 of the server names when the Array or the VArray is missing: on the routes by id and by primary
+# attributes; a missing collection names COLLECTION_NAME_PARAM, which wins over them
+ARRAY_NOT_FOUND_PARAMS = ("array_id", "primary_attributes")
+# the dictionaries of the attributes a 400 of DekerAttributesError may name in its parameters, in the order deker names
+# them in DekerAttributesError.dictionaries
+ATTRIBUTES_DICTIONARIES = ("primary_attributes", "custom_attributes")
 
 RATE_ERROR_MESSAGE = "Too many requests, try again later"
 TOO_LARGE_ERROR_MESSAGE = "Requested object is too large, use smaller subset"
@@ -32,8 +38,11 @@ MAX_KEEPALIVE_CONNECTIONS = 20
 REBALANCING_STATUS = "rebalancing"
 NORMAL_STATUS = "normal"
 
-# seconds the http client waits for an answer beyond the timeout of the operation: the way there and back
-NETWORK_TIMEOUT_MARGIN = 5
+# seconds the http client waits for an answer beyond the timeout of the operation: 5 s the server of a cluster waits
+# for the confirmation of its command on top of that timeout (RAFT_MEMBERSHIP_TIMEOUT of the server) and 2 s for the
+# network, so the client gets the 504 of a silent server rather than a cut connection; with 5 s the client gave up
+# exactly when the server did
+NETWORK_TIMEOUT_MARGIN = 7
 TIMEOUT_PARAM = "timeout"  # query parameter with the seconds of the operation, sent only when the call gives them
 TIMEOUT_HEADER = "X-Deker-Timeout"  # seconds the server applied to the operation
 TIMEOUT_CAPPED_HEADER = "X-Deker-Timeout-Capped"  # seconds asked, when the server cut them down to its limit

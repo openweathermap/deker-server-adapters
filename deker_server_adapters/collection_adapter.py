@@ -1,4 +1,5 @@
 from collections.abc import Generator
+from typing import NoReturn
 
 from cantok import AbstractToken, DefaultToken
 from deker import Collection
@@ -8,13 +9,36 @@ from deker.tools.decorators import check_ctx_state
 from deker.uri import Uri
 from deker_tools.cancel import check, mark_started
 from deker_tools.typings import Sentinel, SentinelType
+from httpx import Response
 
-from deker_server_adapters.base import BaseServerAdapterMixin, deletion_kwargs, raise_for_status, timeout_kwargs
+from deker_server_adapters.base import (
+    BaseServerAdapterMixin,
+    deletion_kwargs,
+    raise_for_status,
+    server_message,
+    server_parameters,
+    success_body,
+    timeout_kwargs,
+)
 from deker_server_adapters.consts import BAD_REQUEST, COLLECTION_NAME_PARAM, NOT_FOUND, STATUS_CREATED, STATUS_OK
 from deker_server_adapters.errors import DekerServerError
 from deker_server_adapters.httpx_client import HttpxClient
 from deker_server_adapters.utils.requests import make_request
 from deker_server_adapters.utils.version import get_api_version
+
+
+def raise_for_collection_status(response: Response | None, message: str) -> NoReturn:
+    """Raise the error of deker for a response of the server to an operation of a collection which is not 200.
+
+    :param response: the response, ``None`` when no node answered
+    :param message: what the adapter was doing
+    :raises DekerCollectionNotExistsError: if the server answered 404, whatever its ``parameters``: a route of a
+      collection has nothing else to miss
+    :raises DekerServerError: for any other status, or if no node answered, as ``raise_for_status`` reads it
+    """
+    if response is not None and response.status_code == NOT_FOUND:
+        raise DekerCollectionNotExistsError(f"{message}: {server_message(response)}")
+    raise_for_status(response, message)
 
 
 class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]):
@@ -37,6 +61,9 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
     def delete(self, collection: "Collection", *, background: bool, _empty_trash: bool, token: AbstractToken) -> None:
         """Delete collection from server: one request, the server deletes it and empties its trash.
 
+        A collection deleted already is not an error, as with the local adapters: the server answers 404 naming the
+        collection in its ``parameters``, and the deletion returns.
+
         :param collection: Deker's collection instance
         :param background: sent to the server: it answers right after the deletion and empties its trash in the
           background; it also sets how long the request waits, see ``deletion_kwargs``
@@ -44,7 +71,7 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
           trash after each deletion it makes, by ``background``
         :param token: token of the write operation
         :raises TokenCancelledError: if the token is cancelled before the request is sent
-        :raises DekerCollectionNotExistsError: if the server answered 404
+        :raises DekerCollectionNotExistsError: if the server answered 404 without naming the collection
         :raises DekerClusterError: if the server answered 503: it cannot take the request now
         :raises DekerServerError: if the server answered anything else but 200
         """
@@ -58,10 +85,10 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         if response.status_code == STATUS_OK:
             return
 
-        if response.status_code == NOT_FOUND:
-            raise DekerCollectionNotExistsError
+        if response.status_code == NOT_FOUND and COLLECTION_NAME_PARAM in server_parameters(response):
+            return  # deleted already: not an error, as with the local adapters
 
-        raise_for_status(response, "Collection wasn't deleted")
+        raise_for_collection_status(response, "Collection wasn't deleted")
 
     @check_ctx_state
     def create(self, collection: "Collection", *, timeout: int | SentinelType, token: AbstractToken) -> None:
@@ -84,7 +111,7 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         if response.status_code == STATUS_CREATED:
             return
 
-        if response.status_code == BAD_REQUEST and COLLECTION_NAME_PARAM in response.json().get("parameters", []):
+        if response.status_code == BAD_REQUEST and COLLECTION_NAME_PARAM in server_parameters(response):
             raise DekerCollectionAlreadyExistsError
 
         raise_for_status(response, "Collection wasn't created")
@@ -96,7 +123,7 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         :param name: Name of collection
         :returns: collection metadata as a dict
         :raises DekerCollectionNotExistsError: if the server answered 404
-        :raises DekerServerError: if the server answered anything else but 200
+        :raises DekerServerError: if the server answered anything else but 200, or sent a body that is not the metadata
         """
         url = f"{self.collection_url_prefix}/{name}"
         if self.client.cluster_mode:
@@ -104,13 +131,11 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         else:
             response = self.client.get(url)
 
+        message = f"Couldn't get the collection {name=}"
         if response and response.status_code == STATUS_OK:
-            return response.json()
+            return success_body(response, message, dict)
 
-        if response and response.status_code == NOT_FOUND:
-            raise DekerCollectionNotExistsError
-
-        raise_for_status(response, f"Couldn't get the collection {name=}")
+        raise_for_collection_status(response, message)
 
     @check_ctx_state
     def clear(self, collection: "Collection", *, background: bool, _empty_trash: bool, token: AbstractToken) -> None:
@@ -137,13 +162,10 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
             **deletion_kwargs(background=background, write_lock_timeout=self.ctx.config.write_lock_timeout),
         )
 
-        if response.status_code == NOT_FOUND:
-            raise DekerCollectionNotExistsError
-
         if response.status_code == STATUS_OK:
             return
 
-        raise_for_status(response, f"Couldn't clear the collection {collection.name}")
+        raise_for_collection_status(response, f"Couldn't clear the collection {collection.name}")
 
     @check_ctx_state
     def empty_trash(self, *, background: bool) -> None:
@@ -184,7 +206,7 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         """Iterate over the metadata of the collections of the server.
 
         :yields: the metadata of every collection
-        :raises DekerServerError: if the server answered anything but 200
+        :raises DekerServerError: if the server answered anything but 200, or sent a body that is not their list
         """
         nodes = [node.url.raw_url for node in self.nodes] if self.client.cluster_mode else [str(self.client.base_url)]
         all_collections_response = make_request(
@@ -196,5 +218,4 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
                 "Couldn't get list of collections",
             )
 
-        results = all_collections_response.json()
-        yield from results
+        yield from success_body(all_collections_response, "Couldn't get list of collections", list)

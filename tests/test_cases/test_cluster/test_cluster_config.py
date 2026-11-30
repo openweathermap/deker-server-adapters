@@ -13,6 +13,7 @@ from deker_server_adapters.cluster_config import (
     is_config_in_cluster_mode,
     request_and_apply_config,
 )
+from deker_server_adapters.consts import LAST_MODIFIED_HEADER
 from deker_server_adapters.errors import DekerClusterError, DekerServerError
 
 
@@ -59,7 +60,85 @@ def test_unreachable_servers_are_named_with_the_reason(ctx: CTX, httpx_mock: HTT
     assert ctx.extra["httpx_client"].is_closed
 
 
-def test_config_without_last_modified_header_is_rejected(ctx: CTX, httpx_mock: HTTPXMock, mocked_ping: dict):
-    httpx_mock.add_response(url=re.compile(r".*/v1/ping.*"), json=mocked_ping)
-    with pytest.raises(DekerClusterError, match="last-modified"):
+@pytest.mark.parametrize(
+    "body", [pytest.param(b"m", id="not-json"), pytest.param(b"\x80m", id="not-utf-8"), pytest.param(b"", id="empty")]
+)
+def test_a_config_that_is_not_json_is_rejected(body: bytes, ctx: CTX, httpx_mock: HTTPXMock):
+    """A cluster uri needs the config: a ping body that is not JSON, not UTF-8 or empty is DekerClusterError."""
+    httpx_mock.add_response(url=re.compile(r".*/v1/ping.*"), content=body)
+    with pytest.raises(DekerClusterError) as raised:
         request_and_apply_config(ctx)
+    assert type(raised.value) is DekerClusterError
+    assert str(raised.value) == (
+        f"Server responded with wrong config. Couldn't parse json \nResponse: status=200, message={body!r}"
+    )
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__ is True
+
+
+@pytest.mark.parametrize("body", [b'["mode"]', b'"cluster"', b"null", b"5"])
+def test_a_config_that_is_not_a_json_object_is_rejected(body: bytes, ctx: CTX, httpx_mock: HTTPXMock):
+    """A ping body that is JSON but not an object is no config: for a cluster uri it is DekerClusterError, as no config
+    at all; it was an AttributeError of Python."""
+    httpx_mock.add_response(url=re.compile(r".*/v1/ping.*"), content=body, headers={LAST_MODIFIED_HEADER: "foo"})
+    with pytest.raises(DekerClusterError) as raised:
+        request_and_apply_config(ctx)
+    assert type(raised.value) is DekerClusterError
+    assert str(raised.value) == (
+        "Server responded with wrong config. Key 'mode' either doesn't exist or its value differs from 'cluster'"
+    )
+    assert raised.value.__context__ is None
+
+
+def test_config_without_last_modified_header_is_rejected(ctx: CTX, httpx_mock: HTTPXMock, mocked_ping: dict):
+    """A complete config without the header names the header, raised without a chained error."""
+    httpx_mock.add_response(url=re.compile(r".*/v1/ping.*"), json=mocked_ping)
+    with pytest.raises(DekerClusterError) as raised:
+        request_and_apply_config(ctx)
+    assert str(raised.value) == (
+        f"No last-modified header found in response. \nResponse: status=200, message={mocked_ping}"
+    )
+    assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        pytest.param(b'{"mode": "cluster"}', "{'mode': 'cluster'}", id="no-leader-id"),
+        pytest.param(
+            b'{"mode": "cluster", "leader_id": "a", "raft": [{"id": "a", "host": "h", "port": 1}]}',
+            "{'mode': 'cluster', 'leader_id': 'a', 'raft': [{'id': 'a', 'host': 'h', 'port': 1}]}",
+            id="no-current-nodes",
+        ),
+        pytest.param(
+            b'{"mode": "cluster", "leader_id": "a", "raft": [{"id": "a", "host": "h", "port": 1, "colour": "red"}], '
+            b'"current": []}',
+            "{'mode': 'cluster', 'leader_id': 'a', 'raft': [{'id': 'a', 'host': 'h', 'port': 1, 'colour': 'red'}], "
+            "'current': []}",
+            id="a-node-with-an-unknown-key",
+        ),
+    ],
+)
+@pytest.mark.parametrize("header", [True, False])
+def test_an_incomplete_config_is_rejected_as_such(
+    body: bytes, shown: str, header: bool, ctx: CTX, httpx_mock: HTTPXMock
+):
+    """A cluster config the client cannot build is DekerClusterError saying so, not that the header is missing; the
+    config of the client stays. Without the header the header is named first, as before."""
+    headers = {LAST_MODIFIED_HEADER: "foo"} if header else {}
+    httpx_mock.add_response(url=re.compile(r".*/v1/ping.*"), content=body, headers=headers)
+    config = ctx.extra["cluster_config"]
+    with pytest.raises(DekerClusterError) as raised:
+        request_and_apply_config(ctx)
+    if header:
+        assert str(raised.value) == (
+            "Server responded with wrong config. It is not a complete cluster config "
+            f"\nResponse: status=200, message={shown}"
+        )
+        assert raised.value.__cause__ is None
+        assert raised.value.__suppress_context__ is True
+    else:
+        assert (
+            str(raised.value) == f"No last-modified header found in response. \nResponse: status=200, message={shown}"
+        )
+    assert ctx.extra["cluster_config"] is config

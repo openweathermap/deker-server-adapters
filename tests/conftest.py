@@ -16,6 +16,12 @@ from deker.arrays import Array, VArray
 from deker.collection import Collection
 from deker.config import DekerConfig
 from deker.ctx import CTX
+from deker.errors import (
+    DekerArrayAlreadyExistsError,
+    DekerAttributesError,
+    DekerCollectionNotExistsError,
+    DekerInstanceNotExistsError,
+)
 from deker.uri import Uri
 from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
 from deker_tools.cancel import TokenCancelledError, TokenTimeoutError
@@ -26,6 +32,7 @@ from deker_server_adapters.array_adapter import ServerArrayAdapter
 from deker_server_adapters.cluster_config import apply_config
 from deker_server_adapters.collection_adapter import ServerCollectionAdapter
 from deker_server_adapters.consts import LAST_MODIFIED_HEADER, NORMAL_STATUS, REBALANCING_STATUS
+from deker_server_adapters.errors import DekerServerError
 from deker_server_adapters.factory import AdaptersFactory
 from deker_server_adapters.httpx_client import HttpxClient
 from deker_server_adapters.utils.version import get_api_version
@@ -81,10 +88,10 @@ FIRED_TOKENS = [
 ]
 # the http timeout of a deletion, of the clearing of a collection and of the emptying of the trash, by the background
 # of the request: with it the server answers after the moves, so the client waits write_lock_timeout of the context
-# (1 s) and 5 s for the way there and back; without it the server answers after the removal of its trash, which no
+# (1 s) and 7 s more (NETWORK_TIMEOUT_MARGIN); without it the server answers after the removal of its trash, which no
 # setting bounds, so the request goes without a timeout
 DELETION_TIMEOUTS = [
-    pytest.param(True, httpx.Timeout(6).as_dict(), id="background-waits-the-lock-and-5-s"),
+    pytest.param(True, httpx.Timeout(8).as_dict(), id="background-waits-the-lock-and-7-s"),
     pytest.param(False, httpx.Timeout(None).as_dict(), id="foreground-waits-without-a-limit"),
 ]
 # timeouts the http client may be built with (httpx_conf of the client): none of them reaches a deletion
@@ -94,6 +101,303 @@ CLIENT_TIMEOUTS = [
     pytest.param(httpx.Timeout(60), id="client-60-s"),
     pytest.param(httpx.Timeout(None), id="client-without-a-limit"),
 ]
+# the message of the server in the answers 404 below
+NOT_FOUND_MESSAGE = "Array 0f8e is not found"
+# answers of the server to a request of an Array or a VArray and the error each one raises: a 404 naming
+# "collection_name" in its "parameters" means the collection does not exist, whatever else it names; a 404 naming
+# "array_id" (the routes by id) or "primary_attributes" (the routes by primary attributes) means the Array or the
+# VArray does not exist; any other answer and any body that is not such JSON is DekerServerError
+NOT_FOUND_ANSWERS = [
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": ["array_id"]}},
+        DekerInstanceNotExistsError,
+        id="404-array-id",
+    ),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": ["primary_attributes"]}},
+        DekerInstanceNotExistsError,
+        id="404-primary-attributes",
+    ),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": ["collection_name", "array_id"]}},
+        DekerCollectionNotExistsError,
+        id="404-collection-name-and-array-id",
+    ),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": ["primary_attributes", "collection_name"]}},
+        DekerCollectionNotExistsError,
+        id="404-primary-attributes-and-collection-name",
+    ),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": ["collection_name"]}},
+        DekerCollectionNotExistsError,
+        id="404-collection-name",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": NOT_FOUND_MESSAGE, "parameters": ["collection_name"]}},
+        DekerServerError,
+        id="400-collection-name",
+    ),
+    pytest.param(404, {"json": {"code": 404, "message": NOT_FOUND_MESSAGE}}, DekerServerError, id="404-no-parameters"),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": []}},
+        DekerServerError,
+        id="404-empty-parameters",
+    ),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": ["username"]}},
+        DekerServerError,
+        id="404-other-parameter",
+    ),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": "array_id"}},
+        DekerServerError,
+        id="404-parameters-not-a-list",
+    ),
+    pytest.param(
+        404,
+        {"json": {"code": 404, "message": NOT_FOUND_MESSAGE, "parameters": [{"array_id": "0f8e"}]}},
+        DekerServerError,
+        id="404-parameters-not-names",
+    ),
+    pytest.param(404, {"json": ["array_id"]}, DekerServerError, id="404-body-a-json-list"),
+    pytest.param(404, {"text": "array_id is not found"}, DekerServerError, id="404-body-not-json"),
+    pytest.param(404, {"content": b"\x80array_id is not found"}, DekerServerError, id="404-body-not-utf-8"),
+    pytest.param(404, {"content": b""}, DekerServerError, id="404-body-empty"),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": NOT_FOUND_MESSAGE, "parameters": ["array_id"]}},
+        DekerServerError,
+        id="400-array-id",
+    ),
+    pytest.param(
+        500,
+        {"json": {"code": 500, "message": NOT_FOUND_MESSAGE, "parameters": ["primary_attributes"]}},
+        DekerServerError,
+        id="500-primary-attributes",
+    ),
+]
+# the answers 404 of the list above
+NOT_FOUND_ANSWERS_404 = [param for param in NOT_FOUND_ANSWERS if param.values[0] == 404]
+# bodies of an error answer of the server: the body, the text the deker error of 409, 423 and 504 carries (the
+# "message" of the JSON, or the whole body as text, a byte that is not UTF-8 replaced with U+FFFD), and what
+# DekerServerError shows after "message=" (the JSON, or the first bytes of the body as bytes)
+ERROR_BODIES = [
+    pytest.param(
+        b'{"code": 0, "message": "Array is held"}',
+        "Array is held",
+        "{'code': 0, 'message': 'Array is held'}",
+        id="json-message",
+    ),
+    pytest.param(b'{"code": 0}', '{"code": 0}', "{'code': 0}", id="json-no-message"),
+    pytest.param(b"held by a proxy", "held by a proxy", "b'held by a proxy'", id="not-json"),
+    pytest.param(b"\x80held by a proxy", "\ufffdheld by a proxy", "b'\\x80held by a proxy'", id="not-utf-8"),
+    pytest.param(b"", "", "b''", id="empty"),
+]
+# the message of the server in the answers 400 below
+REFUSED_MESSAGE = "Array with primary attributes {'p': 1} already exists in collection test"
+# answers of the server to a creation of an Array or a VArray and to an update of its custom attributes, the error each
+# one raises and the names of the dictionaries DekerAttributesError carries: only a 400 is read, and only by the
+# "class" of its JSON body, never by its text; "DekerArrayAlreadyExistsError" is that error, "DekerAttributesError" is
+# that error with the names of "primary_attributes" and "custom_attributes" its "parameters" give, in this order; any
+# other answer is DekerServerError
+REFUSED_ANSWERS = [
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE, "class": "DekerArrayAlreadyExistsError"}},
+        DekerArrayAlreadyExistsError,
+        (),
+        id="400-already-exists",
+    ),
+    pytest.param(
+        400,
+        {
+            "json": {
+                "code": 400,
+                "message": REFUSED_MESSAGE,
+                "class": "DekerArrayAlreadyExistsError",
+                "parameters": ["primary_attributes"],
+            }
+        },
+        DekerArrayAlreadyExistsError,
+        (),
+        id="400-already-exists-with-parameters",
+    ),
+    pytest.param(
+        400,
+        {
+            "json": {
+                "code": 400,
+                "message": REFUSED_MESSAGE,
+                "class": "DekerAttributesError",
+                "parameters": ["primary_attributes"],
+            }
+        },
+        DekerAttributesError,
+        ("primary_attributes",),
+        id="400-attributes-primary",
+    ),
+    pytest.param(
+        400,
+        {
+            "json": {
+                "code": 400,
+                "message": REFUSED_MESSAGE,
+                "class": "DekerAttributesError",
+                "parameters": ["custom_attributes"],
+            }
+        },
+        DekerAttributesError,
+        ("custom_attributes",),
+        id="400-attributes-custom",
+    ),
+    pytest.param(
+        400,
+        {
+            "json": {
+                "code": 400,
+                "message": REFUSED_MESSAGE,
+                "class": "DekerAttributesError",
+                "parameters": ["custom_attributes", "primary_attributes"],
+            }
+        },
+        DekerAttributesError,
+        ("primary_attributes", "custom_attributes"),
+        id="400-attributes-both-primary-first",
+    ),
+    pytest.param(
+        400,
+        {
+            "json": {
+                "code": 400,
+                "message": REFUSED_MESSAGE,
+                "class": "DekerAttributesError",
+                "parameters": ["id_", "custom_attributes", 5, None, {"primary_attributes": 1}, "custom_attributes"],
+            }
+        },
+        DekerAttributesError,
+        ("custom_attributes",),
+        id="400-attributes-only-the-two-names",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE, "class": "DekerAttributesError"}},
+        DekerAttributesError,
+        (),
+        id="400-attributes-without-parameters",
+    ),
+    pytest.param(
+        400,
+        {
+            "json": {
+                "code": 400,
+                "message": REFUSED_MESSAGE,
+                "class": "DekerAttributesError",
+                "parameters": "primary_attributes",
+            }
+        },
+        DekerAttributesError,
+        (),
+        id="400-attributes-parameters-not-a-list",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE, "class": "DekerValidationError"}},
+        DekerServerError,
+        (),
+        id="400-other-class",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE, "class": "dekerarrayalreadyexistserror"}},
+        DekerServerError,
+        (),
+        id="400-class-in-other-case",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE, "class": ["DekerArrayAlreadyExistsError"]}},
+        DekerServerError,
+        (),
+        id="400-class-not-a-string",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE, "class": None}},
+        DekerServerError,
+        (),
+        id="400-class-null",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE}},
+        DekerServerError,
+        (),
+        id="400-no-class-the-text-says-already-exists",
+    ),
+    pytest.param(
+        400,
+        {"json": {"code": 400, "message": REFUSED_MESSAGE, "parameters": ["primary_attributes"]}},
+        DekerServerError,
+        (),
+        id="400-no-class-the-parameters-name-the-attributes",
+    ),
+    pytest.param(400, {"json": ["DekerArrayAlreadyExistsError"]}, DekerServerError, (), id="400-body-a-json-list"),
+    pytest.param(
+        400, {"text": '"class": "DekerArrayAlreadyExistsError"'}, DekerServerError, (), id="400-body-not-json"
+    ),
+    pytest.param(
+        400,
+        {"content": b'\x80{"class": "DekerArrayAlreadyExistsError"}'},
+        DekerServerError,
+        (),
+        id="400-body-not-utf-8",
+    ),
+    pytest.param(400, {"content": b""}, DekerServerError, (), id="400-body-empty"),
+    pytest.param(
+        500,
+        {"json": {"code": 500, "message": REFUSED_MESSAGE, "class": "DekerArrayAlreadyExistsError"}},
+        DekerServerError,
+        (),
+        id="500-already-exists",
+    ),
+    pytest.param(
+        422,
+        {
+            "json": {
+                "code": 422,
+                "message": REFUSED_MESSAGE,
+                "class": "DekerAttributesError",
+                "parameters": ["primary_attributes"],
+            }
+        },
+        DekerServerError,
+        (),
+        id="422-attributes",
+    ),
+]
+# bodies of an answer 200 the client cannot read, by what the client expects: a JSON object or a JSON list; the body
+# and what DekerServerError shows after "message=" (the JSON, or the first bytes of the body as bytes)
+BROKEN_BODIES_OF_SUCCESS = [
+    pytest.param(b"m", "b'm'", id="not-json"),
+    pytest.param(b"\x80m", "b'\\x80m'", id="not-utf-8"),
+    pytest.param(b"", "b''", id="empty"),
+    pytest.param(b"null", "None", id="json-null"),
+    pytest.param(b'"m"', "m", id="a-json-string"),
+]
+BROKEN_OBJECTS_OF_SUCCESS = [*BROKEN_BODIES_OF_SUCCESS, pytest.param(b'["m"]', "['m']", id="a-json-list")]
+BROKEN_LISTS_OF_SUCCESS = [*BROKEN_BODIES_OF_SUCCESS, pytest.param(b'{"m": 1}', "{'m': 1}", id="a-json-object")]
+# what the client says of such a body, after what it was doing
+BROKEN_BODY_TEXT = "the body of the response is not the expected JSON"
 
 
 def fired_token(kind: str) -> AbstractToken:

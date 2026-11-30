@@ -11,7 +11,8 @@ import pytest
 from deker.ctx import CTX
 from pytest_httpx import HTTPXMock
 
-from deker_server_adapters.consts import KEEPALIVE_EXPIRY
+from deker_server_adapters.consts import KEEPALIVE_EXPIRY, TOO_LARGE_ERROR_MESSAGE
+from deker_server_adapters.errors import DekerClusterError, DekerDataPointsLimitError
 from deker_server_adapters.httpx_client import HttpxClient
 
 DROPPED = [
@@ -191,3 +192,112 @@ def test_a_timeout_cut_down_by_the_server_is_a_warning(
     assert response.status_code == 200
     warnings = [record.getMessage() for record in caplog.records if record.levelno == logging.WARNING]
     assert warnings == ([warning] if warning else [])
+
+
+# bodies of a 412 or a 421 the cluster config cannot be built from, and how DekerClusterError shows them after
+# "message=": the JSON, or the first bytes of the body as bytes
+BROKEN_CONFIGS = [
+    pytest.param(b'{"code": 412, "message": "stale"}', "{'code': 412, 'message': 'stale'}", id="an-error-of-a-proxy"),
+    pytest.param(b'{"mode": "cluster"}', "{'mode': 'cluster'}", id="no-leader-id"),
+    pytest.param(
+        b'{"mode": "cluster", "leader_id": "a", "raft": [{"id": "a", "host": "h", "port": 1}]}',
+        "{'mode': 'cluster', 'leader_id': 'a', 'raft': [{'id': 'a', 'host': 'h', 'port': 1}]}",
+        id="no-current-nodes",
+    ),
+    pytest.param(
+        b'{"leader_id": "a", "raft": [{"id": "a", "host": "h", "port": 1}], "current": []}',
+        "{'leader_id': 'a', 'raft': [{'id': 'a', 'host': 'h', 'port': 1}], 'current': []}",
+        id="no-mode",
+    ),
+    pytest.param(
+        b'{"mode": "cluster", "leader_id": "a", "raft": [{"id": "a", "host": "h", "port": 1, "colour": "red"}], '
+        b'"current": []}',
+        "{'mode': 'cluster', 'leader_id': 'a', 'raft': [{'id': 'a', 'host': 'h', 'port': 1, 'colour': 'red'}], "
+        "'current': []}",
+        id="a-node-with-an-unknown-key",
+    ),
+    pytest.param(
+        b'{"mode": "cluster", "leader_id": "a", "raft": ["a"], "current": []}',
+        "{'mode': 'cluster', 'leader_id': 'a', 'raft': ['a'], 'current': []}",
+        id="a-node-not-an-object",
+    ),
+    pytest.param(
+        b'{"mode": "cluster", "leader_id": "a", "raft": 5, "current": []}',
+        "{'mode': 'cluster', 'leader_id': 'a', 'raft': 5, 'current': []}",
+        id="the-nodes-not-a-list",
+    ),
+    pytest.param(b'["leader_id"]', "['leader_id']", id="a-json-list"),
+    pytest.param(b"stale", "b'stale'", id="not-json"),
+    pytest.param(b"\x80stale", "b'\\x80stale'", id="not-utf-8"),
+    pytest.param(b"", "b''", id="empty"),
+]
+
+
+@pytest.mark.parametrize("status", [412, 421])
+@pytest.mark.parametrize(("body", "shown"), BROKEN_CONFIGS)
+def test_a_broken_config_of_a_stale_or_a_non_leader_answer_is_the_cluster_error(
+    status: int, body: bytes, shown: str, httpx_mock: HTTPXMock, ctx: CTX
+):
+    """A 412 or a 421 whose body is not a complete cluster config is DekerClusterError with the body, raised without a
+    chained error; the config of the client stays, the request is not repeated."""
+    client: HttpxClient = ctx.extra["httpx_client"]
+    config, base_url = ctx.extra.get("cluster_config"), client.base_url
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*/v1/collection/test$"), content=body)
+
+    with pytest.raises(DekerClusterError) as raised:
+        client.request("PUT", "/v1/collection/test", retry_on_hash_failure=True)
+
+    assert type(raised.value) is DekerClusterError
+    assert str(raised.value) == (
+        "Server responded with wrong config. It is not a complete cluster config "
+        f"\nResponse: status={status}, message={shown}"
+    )
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__ is True
+    assert ctx.extra.get("cluster_config") is config
+    assert client.base_url == base_url
+    assert len(httpx_mock.get_requests(method="PUT")) == 1
+
+
+@pytest.mark.parametrize("status", [412, 421])
+def test_a_config_without_its_leader_among_the_nodes_is_the_cluster_error(status: int, httpx_mock: HTTPXMock, ctx: CTX):
+    """A config whose leader is not among the nodes is DekerClusterError, as at the ping; the config stays."""
+    client: HttpxClient = ctx.extra["httpx_client"]
+    config = ctx.extra.get("cluster_config")
+    body = {"mode": "cluster", "leader_id": "z", "raft": [{"id": "a", "host": "h", "port": 1}], "current": []}
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*/v1/collection/test$"), json=body)
+
+    with pytest.raises(DekerClusterError) as raised:
+        client.request("PUT", "/v1/collection/test", retry_on_hash_failure=True)
+
+    assert str(raised.value) == "No leader has been found"
+    assert ctx.extra.get("cluster_config") is config
+
+
+@pytest.mark.parametrize(
+    ("body", "refused"),
+    [
+        pytest.param(b'{"class": "DekerMemoryError", "message": "m"}', False, id="the-memory-of-the-server"),
+        pytest.param(b'{"class": "DekerDatapointError"}', True, id="other-class"),
+        pytest.param(b'{"code": 413}', True, id="no-class"),
+        pytest.param(b'["DekerMemoryError"]', True, id="a-json-list"),
+        pytest.param(b"DekerMemoryError", True, id="not-json"),
+        pytest.param(b"\x80DekerMemoryError", True, id="not-utf-8"),
+        pytest.param(b"", True, id="empty"),
+    ],
+)
+def test_a_too_large_answer_is_the_limit_error_whatever_its_body(
+    body: bytes, refused: bool, httpx_mock: HTTPXMock, ctx: CTX
+):
+    """A 413 is DekerDataPointsLimitError unless its JSON names DekerMemoryError of the server, which is returned to
+    the adapter; a body that is not such JSON never raises an error of the parser."""
+    client: HttpxClient = ctx.extra["httpx_client"]
+    httpx_mock.add_response(status_code=413, url=re.compile(r".*/v1/collection/test$"), content=body)
+    if refused:
+        with pytest.raises(DekerDataPointsLimitError) as raised:
+            client.request("GET", "/v1/collection/test")
+        assert type(raised.value) is DekerDataPointsLimitError
+        assert str(raised.value) == TOO_LARGE_ERROR_MESSAGE
+        assert raised.value.__context__ is None
+    else:
+        assert client.request("GET", "/v1/collection/test").status_code == 413

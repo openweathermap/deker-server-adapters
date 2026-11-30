@@ -16,7 +16,17 @@ from deker import ArraySchema, AttributeSchema, DimensionSchema
 from deker.arrays import Array
 from deker.collection import Collection
 from deker.ctx import CTX
-from deker.errors import DekerArrayTypeError, DekerFilterError, DekerLockError, DekerTimeoutError, DekerValidationError
+from deker.errors import (
+    DekerArrayAlreadyExistsError,
+    DekerArrayTypeError,
+    DekerAttributesError,
+    DekerFilterError,
+    DekerLockError,
+    DekerTimeoutError,
+    DekerValidationError,
+    DekerVSubsetError,
+)
+from deker.tools.decorators import NOT_EXISTING_ERRORS
 from deker_local_adapters.storage_adapters.hdf5.hdf5_storage_adapter import HDF5StorageAdapter
 from deker_tools.cancel import TokenCancelledError, cancellation_scope, write_token
 from deker_tools.slices import slices_to_str
@@ -25,10 +35,19 @@ from httpx import ReadTimeout
 from pytest_httpx import HTTPXMock
 
 from tests.conftest import (
+    BROKEN_BODY_TEXT,
+    BROKEN_LISTS_OF_SUCCESS,
+    BROKEN_OBJECTS_OF_SUCCESS,
     CLIENT_TIMEOUTS,
     CLUSTER_MODE,
     DELETION_TIMEOUTS,
+    ERROR_BODIES,
     FIRED_TOKENS,
+    NOT_FOUND_ANSWERS,
+    NOT_FOUND_ANSWERS_404,
+    NOT_FOUND_MESSAGE,
+    REFUSED_ANSWERS,
+    REFUSED_MESSAGE,
     array_operation_kwargs,
     cancel_and_answer,
     fired_token,
@@ -77,6 +96,31 @@ def test_create_fails_no_id(
             timeout=Sentinel,
             token=DefaultToken(),
         )
+
+
+@pytest.mark.parametrize(
+    "body", [pytest.param(b"m", id="not-json"), pytest.param(b"\x80m", id="not-utf-8"), pytest.param(b"", id="empty")]
+)
+def test_create_fails_on_a_body_that_is_not_json(
+    body: bytes,
+    httpx_mock: HTTPXMock,
+    server_array_adapter: ServerArrayAdapter,
+    array: Array,
+    collection: Collection,
+):
+    """A 201 whose body is not JSON, not UTF-8 or empty is DekerServerError with the first bytes of the body."""
+    httpx_mock.add_response(status_code=201, url=re.compile(r".*array.*"), content=body)
+    data = array.as_dict
+    with pytest.raises(DekerServerError) as raised, pytest.warns(DeprecationWarning, match="3.0.0"):
+        server_array_adapter.create(
+            {**data, "adapter": server_array_adapter, "collection": collection, "id_": data["id"]},
+            timeout=Sentinel,
+            token=DefaultToken(),
+        )
+    assert type(raised.value) is DekerServerError
+    assert str(raised.value) == f"Couldn't parse json \nResponse: status=201, message={body!r}"
+    assert raised.value.__cause__ is None
+    assert raised.value.__suppress_context__ is True
 
 
 @pytest.mark.parametrize(
@@ -305,16 +349,18 @@ def test_update_rejects_invalid_data_before_any_request(
     assert not [request for request in httpx_mock.get_requests() if request.method == "PUT"]
 
 
-def test_clear_sends_an_empty_body(
+def test_clear_sends_an_empty_list(
     wide_array: Array, httpx_mock: HTTPXMock, server_array_adapter: ServerArrayAdapter, mock_status: None
 ):
+    """The server clears a region by the body ``[]`` only; empty bytes would be data of the wrong shape, 400."""
     httpx_mock.add_response(url=re.compile(r".*/array/.*"))
     server_array_adapter.clear(
         wide_array, np.index_exp[:, 1], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
     )
     request = httpx_mock.get_requests()[-1]
     assert request.method == "PUT"
-    assert request.content == b""
+    assert request.content == b"[]"
+    assert request.headers["Content-Type"] == "application/octet-stream"
 
 
 def test_clear_success(
@@ -757,6 +803,323 @@ def test_held_array_raises_the_lock_error_of_deker(
         getattr(server_array_adapter, method)(array, *args, **array_operation_kwargs(method))
 
 
+@pytest.mark.parametrize(("method", "args"), [*(held for held in HELD_METHODS if held[0] != "delete"), ("create", ())])
+@pytest.mark.parametrize(("status", "answer", "error"), NOT_FOUND_ANSWERS)
+def test_a_missing_array_raises_the_not_exists_error_of_deker(
+    method: str,
+    args: tuple,
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    array: Array,
+    request: pytest.FixtureRequest,
+    mode: str,
+):
+    """A 404 naming the collection in its ``parameters`` is DekerCollectionNotExistsError, one naming only the Array
+    is DekerInstanceNotExistsError, both with the message of the server, as an Array of a deleted collection and a
+    missing Array raise locally; any other answer is DekerServerError, as before. The deletion is not here: see
+    ``test_a_second_deletion_is_not_an_error``."""
+    if mode == CLUSTER_MODE and method != "create":
+        request.getfixturevalue("mocked_filestatus_check_unmoved")
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*array.*"), **answer)
+    with pytest.raises(error) as raised:
+        getattr(server_array_adapter, method)(array, *args, **array_operation_kwargs(method))
+    assert type(raised.value) is error
+    assert raised.value.__context__ is None
+    if error in NOT_EXISTING_ERRORS:
+        assert str(raised.value).endswith(f": {NOT_FOUND_MESSAGE}")
+
+
+@pytest.mark.parametrize(("status", "answer", "error"), NOT_FOUND_ANSWERS)
+def test_a_second_deletion_is_not_an_error(
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    array: Array,
+    request: pytest.FixtureRequest,
+    mode: str,
+):
+    """As locally, the deletion of an Array deleted already, or of an Array of a deleted collection, returns ``None``:
+    a 404 naming the collection or the Array in its ``parameters``; any other answer raises as before."""
+    if mode == CLUSTER_MODE:
+        request.getfixturevalue("mocked_filestatus_check_unmoved")
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*array.*"), **answer)
+    if error in NOT_EXISTING_ERRORS:
+        assert server_array_adapter.delete(array, **array_operation_kwargs("delete")) is None
+        assert len(httpx_mock.get_requests(method="DELETE")) == 1
+    else:
+        with pytest.raises(error) as raised:
+            server_array_adapter.delete(array, **array_operation_kwargs("delete"))
+        assert type(raised.value) is error
+        assert raised.value.__context__ is None
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "doing"),
+    [
+        pytest.param("create", (), "Couldn't create the array", id="create"),
+        pytest.param("update_meta_custom_attributes", ({"foo": "bar"},), "Couldn't update attributes", id="attributes"),
+    ],
+)
+@pytest.mark.parametrize(("status", "answer", "error", "dictionaries"), REFUSED_ANSWERS)
+def test_a_refused_array_raises_the_error_of_deker_the_server_names(
+    method: str,
+    args: tuple,
+    doing: str,
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    dictionaries: tuple[str, ...],
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    array: Array,
+    request: pytest.FixtureRequest,
+    mode: str,
+):
+    """A 400 whose ``class`` is DekerArrayAlreadyExistsError or DekerAttributesError raises that error of deker with
+    what the adapter was doing and the message of the server, as locally; DekerAttributesError names the dictionaries
+    the ``parameters`` give. Any other answer is DekerServerError."""
+    if mode == CLUSTER_MODE and method != "create":
+        request.getfixturevalue("mocked_filestatus_check_unmoved")
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*array.*"), **answer)
+    with pytest.raises(error) as raised:
+        getattr(server_array_adapter, method)(array, *args, **array_operation_kwargs(method))
+    assert type(raised.value) is error
+    assert raised.value.__context__ is None
+    if error is DekerServerError:
+        assert str(raised.value).startswith(f"{doing} \nResponse: status={status}, message=")
+    else:
+        assert str(raised.value) == f"{doing}: {REFUSED_MESSAGE}"
+    if error is DekerAttributesError:
+        assert raised.value.dictionaries == dictionaries
+    if error is DekerArrayAlreadyExistsError:
+        assert isinstance(raised.value, DekerValidationError)
+
+
+def read_by(lookup: str, adapter: ServerArrayAdapter, array: Array, collection: Collection, primary: dict) -> None:
+    """Read the Array the way the lookup says: its metadata, by its id, by its primary attributes, or its id only."""
+    if lookup == "read-meta":
+        adapter.read_meta(array)
+    elif lookup == "by-id":
+        adapter.get_by_id("id", collection, adapter, None)
+    elif lookup == "by-primary":
+        adapter.get_by_primary_attributes(primary, collection.array_schema, collection, adapter, None)
+    else:
+        adapter.get_id_by_primary_attributes(primary, collection.array_schema)
+
+
+@pytest.mark.parametrize(
+    ("lookup", "doing"),
+    [
+        pytest.param("read-meta", "Couldn't fetch an array", id="read-meta"),
+        pytest.param("by-id", "Couldn't fetch an array", id="by-id"),
+        pytest.param("by-primary", "Couldn't fetch an array", id="by-primary"),
+        pytest.param("id-by-primary", "Couldn't fetch array", id="id-by-primary"),
+    ],
+)
+@pytest.mark.parametrize(("body", "shown"), BROKEN_OBJECTS_OF_SUCCESS)
+def test_a_broken_body_of_a_found_array_is_the_server_error(
+    lookup: str,
+    doing: str,
+    body: bytes,
+    shown: str,
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    array: Array,
+    collection: Collection,
+    collection_with_primary_attributes: Collection,
+    primary_attributes: dict,
+    request: pytest.FixtureRequest,
+    mode: str,
+):
+    """A 200 whose body is not the JSON object of the Array is DekerServerError with what the adapter was doing and
+    the body, raised without a chained error; it was an error of the parser of Python."""
+    if mode == CLUSTER_MODE and lookup == "read-meta":
+        request.getfixturevalue("mocked_filestatus_check_unmoved")
+    httpx_mock.add_response(status_code=200, url=re.compile(r".*/by-(id|primary)/.*"), content=body)
+    found_in = collection if lookup in ("read-meta", "by-id") else collection_with_primary_attributes
+    with pytest.raises(DekerServerError) as raised:
+        read_by(lookup, server_array_adapter, array, found_in, primary_attributes)
+    assert type(raised.value) is DekerServerError
+    assert raised.value.__context__ is None
+    assert str(raised.value) == f"{doing}: {BROKEN_BODY_TEXT} \nResponse: status=200, message={shown}"
+
+
+@pytest.mark.parametrize(
+    ("body", "shown"),
+    [
+        pytest.param(b'{"m": 1}', "{'m': 1}", id="no-id"),
+        pytest.param(b'{"id": 5}', "{'id': 5}", id="id-not-a-string"),
+        pytest.param(b'{"id": null}', "{'id': None}", id="id-null"),
+    ],
+)
+def test_an_answer_without_the_id_is_the_server_error(
+    body: bytes,
+    shown: str,
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    collection_with_primary_attributes: Collection,
+    primary_attributes: dict,
+):
+    """The id of an Array found by its primary attributes is a string; without one the answer is DekerServerError."""
+    httpx_mock.add_response(status_code=200, url=re.compile(r".*/by-primary/.*"), content=body)
+    with pytest.raises(DekerServerError) as raised:
+        server_array_adapter.get_id_by_primary_attributes(
+            primary_attributes, collection_with_primary_attributes.array_schema
+        )
+    assert type(raised.value) is DekerServerError
+    assert str(raised.value) == f"Couldn't fetch array: the response has no id \nResponse: status=200, message={shown}"
+
+
+def test_the_id_found_by_the_primary_attributes_is_returned(
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    collection_with_primary_attributes: Collection,
+    primary_attributes: dict,
+):
+    httpx_mock.add_response(status_code=200, url=re.compile(r".*/by-primary/.*"), json={"id": "0f8e", "m": 1})
+    found = server_array_adapter.get_id_by_primary_attributes(
+        primary_attributes, collection_with_primary_attributes.array_schema
+    )
+    assert found == "0f8e"
+
+
+@pytest.mark.parametrize(("body", "shown"), BROKEN_LISTS_OF_SUCCESS)
+def test_a_broken_list_of_the_arrays_is_the_server_error(
+    body: bytes, shown: str, server_array_adapter: ServerArrayAdapter, httpx_mock: HTTPXMock
+):
+    """A 200 whose body is not the JSON list of the metadata is DekerServerError, raised without a chained error."""
+    httpx_mock.add_response(status_code=200, url=re.compile(r".*/arrays$"), content=body)
+    with pytest.raises(DekerServerError) as raised:
+        list(server_array_adapter)
+    assert type(raised.value) is DekerServerError
+    assert raised.value.__context__ is None
+    assert (
+        str(raised.value) == f"Couldn't get list of arrays: {BROKEN_BODY_TEXT} \nResponse: status=200, message={shown}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("answer", "parameters"),
+    [
+        pytest.param(
+            {"json": {"parameters": ["array_id", "collection_name"]}}, ["array_id", "collection_name"], id="names"
+        ),
+        pytest.param({"json": {"parameters": ["array_id", 1, None, {"a": 1}]}}, ["array_id"], id="the-names-only"),
+        pytest.param({"json": {"code": 404, "message": "m"}}, [], id="no-parameters"),
+        pytest.param({"json": {"parameters": "array_id"}}, [], id="not-a-list"),
+        pytest.param({"json": ["array_id"]}, [], id="a-json-list"),
+        pytest.param({"json": "array_id"}, [], id="a-json-string"),
+        pytest.param({"text": "array_id"}, [], id="not-json"),
+        pytest.param({"content": b"\x80array_id"}, [], id="not-utf-8"),
+        pytest.param({"content": b""}, [], id="empty"),
+    ],
+)
+def test_server_parameters_are_the_names_in_the_body_of_the_answer(answer: dict, parameters: list[str]):
+    """The names of the ``parameters`` of a JSON body; nothing for any other body, which never raises."""
+    assert base.server_parameters(httpx.Response(404, **answer)) == parameters
+
+
+@pytest.mark.parametrize(
+    ("body", "text"),
+    [
+        *[pytest.param(*param.values[:2], id=param.id) for param in ERROR_BODIES],
+        pytest.param(b'{"message": null}', "None", id="message-null"),
+        pytest.param(b'{"message": 5}', "5", id="message-a-number"),
+        pytest.param(b'["m"]', '["m"]', id="a-json-list"),
+    ],
+)
+def test_server_message_is_the_message_of_the_json_or_the_whole_body(body: bytes, text: str):
+    """The ``message`` of a JSON object; the whole body as text otherwise, a byte that is not UTF-8 replaced."""
+    assert base.server_message(httpx.Response(423, content=body)) == text
+
+
+# the statuses raise_for_status reads and the error of deker each one is; any other is DekerServerError
+ERROR_STATUSES = [
+    pytest.param(404, DekerServerError, id="404"),
+    pytest.param(409, DekerVSubsetError, id="409"),
+    pytest.param(423, DekerLockError, id="423"),
+    pytest.param(503, DekerClusterError, id="503"),
+    pytest.param(504, DekerTimeoutError, id="504"),
+    pytest.param(400, DekerServerError, id="other-4xx"),
+    pytest.param(500, DekerServerError, id="other-5xx"),
+]
+
+
+@pytest.mark.parametrize(
+    ("method", "args"),
+    [
+        pytest.param("read_data", (np.index_exp[:],), id="read-data"),
+        pytest.param("update", (np.index_exp[:], np.zeros(shape=(1,), dtype=np.int64)), id="write"),
+        pytest.param("delete", (), id="delete"),
+    ],
+)
+@pytest.mark.parametrize(("status", "error"), ERROR_STATUSES)
+@pytest.mark.parametrize(("body", "text", "shown"), ERROR_BODIES)
+def test_an_error_answer_is_the_error_of_deker_whatever_its_body(
+    method: str,
+    args: tuple,
+    status: int,
+    error: type[Exception],
+    body: bytes,
+    text: str,
+    shown: str,
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    array: Array,
+    request: pytest.FixtureRequest,
+    mode: str,
+):
+    """Whatever the body, even not UTF-8, the status gives the error of deker, raised without a chained one: 409, 423
+    and 504 carry the text of the server, the others show the body after ``message=``."""
+    if mode == CLUSTER_MODE:
+        request.getfixturevalue("mocked_filestatus_check_unmoved")
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*array.*"), content=body)
+    with pytest.raises(error) as raised:
+        getattr(server_array_adapter, method)(array, *args, **array_operation_kwargs(method))
+    assert type(raised.value) is error
+    assert raised.value.__context__ is None
+    if error is DekerVSubsetError:
+        assert (raised.value.message, raised.value.exceptions) == (text, [])
+    elif error is DekerLockError:
+        assert str(raised.value) == text
+    elif error is DekerTimeoutError:
+        assert str(raised.value).endswith(f": {text}")
+    else:
+        assert str(raised.value).endswith(f"\nResponse: status={status}, message={shown}")
+
+
+@pytest.mark.parametrize("lookup", ["by-id", "by-primary", "id-by-primary"])
+@pytest.mark.parametrize(("status", "answer", "error"), NOT_FOUND_ANSWERS_404)
+def test_a_lookup_of_a_missing_array_finds_nothing_whatever_the_parameters(
+    lookup: str,
+    status: int,
+    answer: dict,
+    error: type[Exception],
+    server_array_adapter: ServerArrayAdapter,
+    httpx_mock: HTTPXMock,
+    collection: Collection,
+    collection_with_primary_attributes: Collection,
+    primary_attributes: dict,
+):
+    """A lookup answered 404 returns ``None``: the ``parameters`` of the answer do not turn it into an error."""
+    httpx_mock.add_response(status_code=status, url=re.compile(r".*/by-(id|primary)/.*"), **answer)
+    schema = collection_with_primary_attributes.array_schema
+    if lookup == "by-id":
+        found = server_array_adapter.get_by_id("id", collection, server_array_adapter, None)
+    elif lookup == "by-primary":
+        found = server_array_adapter.get_by_primary_attributes(
+            primary_attributes, schema, collection_with_primary_attributes, server_array_adapter, None
+        )
+    else:
+        found = server_array_adapter.get_id_by_primary_attributes(primary_attributes, schema)
+    assert found is None
+
+
 # The operations of the Array adapter: the method, its arguments after the Array, the status and the body of the
 # answer of the server on success, and the setting of the client the timeout of the request defaults to.
 TIMED_CALLS = [
@@ -805,7 +1168,7 @@ def test_the_timeout_of_the_call_goes_to_the_server(
     mode: str,
     request: pytest.FixtureRequest,
 ):
-    """A given timeout is the query parameter; the http client waits for it, or for the setting, and 5 s more."""
+    """A given timeout is the query parameter; the http client waits for it, or for the setting, and 7 s more."""
     expect_status_check(method, mode, request)
     httpx_mock.add_response(url=re.compile(r".*/array.*"), status_code=status, content=body)
 
@@ -813,7 +1176,7 @@ def test_the_timeout_of_the_call_goes_to_the_server(
 
     [sent] = array_requests(httpx_mock)
     assert sent.url.params.get("timeout") == parameter
-    seconds = 35 if timeout == 30 else getattr(ctx.config, setting) + 5
+    seconds = 37 if timeout == 30 else getattr(ctx.config, setting) + 7
     assert sent.extensions["timeout"] == httpx.Timeout(seconds).as_dict()
 
 
@@ -944,7 +1307,7 @@ def test_clear_sends_the_background_with_the_timeout(
     )
     (sent,) = (request for request in array_requests(httpx_mock) if request.method == "PUT")
     assert dict(sent.url.params) == {**parameters, "background": str(background).lower()}
-    assert sent.content == b""
+    assert sent.content == b"[]"
 
 
 def test_update_sends_no_background(
