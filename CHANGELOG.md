@@ -36,13 +36,44 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
   and an update of the attributes; a VArray written partly (a `409` of the server: some of its
   Arrays could not be written, the others are written) raises `DekerVSubsetError` with the
   message of the server and no causes, as the local adapters do.
-- A stale configuration of the cluster is a `412` of the server, not a `409`; the client refreshes
-  the configuration and retries as before.
-- Every operation of the adapters that reads or changes data takes keyword-only `timeout` and `token`
-  (`deker` 2.0.0): `create`, `create_from_dict`, `read_data`, `update`, `clear`, `delete` and
-  `update_meta_custom_attributes` of the array adapters, `delete_all_by_vid` of the Array adapter, `create`,
-  `clear` and `delete` of the collection adapter. `make_request` and `request_in_cluster` take a keyword-only
-  `token`.
+- A stale configuration of the cluster is a `412` of the server, not a `409`. The client takes the new
+  configuration from the answer. A request sent to the node of an array by the hash ring (every operation
+  of an Array, a read or a write of the data of a VArray, a lookup by id or by primary attributes) is sent
+  once more, to the node of the new configuration, and a read of the metadata of a VArray is repeated;
+  any other request (the operations of a collection, the creation, the custom attributes and the deletion
+  of a VArray, the listing of the arrays) raises `InvalidConfigHash`, and the caller repeats the operation.
+- A `404` of the server to an operation of an Array or a VArray raises the error of DEKER™ the local
+  adapters raise, instead of `DekerServerError`, by the `parameters` of the answer, never by its text:
+  naming `collection_name` (the collection does not exist, for instance deleted by another client),
+  `DekerCollectionNotExistsError`; naming `array_id` or `primary_attributes` and not `collection_name`
+  (the Array or the VArray does not exist), `DekerInstanceNotExistsError`. So on a creation, a read of the
+  metadata or of the data, a write, a clear and an update of the custom attributes. A lookup by
+  id or by primary attributes still returns `None` on a `404`, and the operations of a collection still
+  raise `DekerCollectionNotExistsError`; any other `404` stays `DekerServerError`. Every
+  `DekerCollectionNotExistsError` and `DekerInstanceNotExistsError` of the adapters says what the adapter was doing
+  and the message of the server, for instance `Couldn't clear the collection weather: Collection weather not found`;
+  the operations of a collection raised it with an empty text.
+- A deletion of an Array, a VArray or a collection that is gone already returns `None`, as with the local adapters,
+  instead of raising: the `404` of the server naming `array_id`, `primary_attributes` or `collection_name` (for a
+  collection, `collection_name`) is a success of the deletion. A `404` that names none of them still raises.
+- A `400` of the server to a creation of an Array or a VArray or to an update of its custom attributes raises the
+  error of DEKER™ the local adapters raise, by the `class` field of the answer, never by its text:
+  `"class": "DekerArrayAlreadyExistsError"` (the array exists already) raises `DekerArrayAlreadyExistsError`,
+  `"class": "DekerAttributesError"` (the attributes do not fit the schema) raises `DekerAttributesError` whose
+  `dictionaries` are `primary_attributes` and `custom_attributes` as the `parameters` of the answer name them, in
+  this order. Both say what the adapter was doing and the message of the server; any other `400` stays
+  `DekerServerError`. Needs deker-server 3.0.0, which sends the field.
+- Every operation of the adapters that waits for a lock takes keyword-only `timeout` and `token`
+  (`deker` 2.0.0): `create`, `create_from_dict`, `read_data`, `update`, `clear` and
+  `update_meta_custom_attributes` of the array adapters, `create` of the collection adapter. The deletions
+  take `background`, `_empty_trash` and `token` and no `timeout`: `delete` of the array adapters, `delete`
+  and `clear` of the collection adapter; `clear` of the array adapters takes `background` and
+  `_empty_trash` too, `delete_all_by_vid` of the Array adapter takes `token`. `make_request` and
+  `request_in_cluster` take a keyword-only `token`.
+- The deletion of an Array, a VArray or a collection and the clearing of a collection or of a subset send
+  the `background` query parameter of deker-server 3.0.0 instead of a `timeout` (a clearing of a subset
+  keeps its `timeout`): `true` - the server answers right after it moved the data to its trash,
+  `false` (the default of DEKER™) - after it emptied the trash. A server before 3.0.0 does not know it.
 - An argument that is not given is left out instead of passed as `None`: `DekerServerError` and its
   subclasses without a response take no `response` (the `message` defaults to an empty string),
   `make_request` and `request_in_cluster` without extra arguments of the
@@ -54,8 +85,9 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
   `timeout` query parameter; an operation without one sends none, and the server applies its own default.
   The http client waits for the answer as long as the operation may take, that is its timeout or the
   setting of the client (`read_timeout` for a read, `write_lock_timeout` for the other operations), and
-  5 seconds more for the way there and back. The http client without an operation (the ping and the
-  configuration of the cluster) keeps its own timeout.
+  7 seconds more: 5 for the wait of a cluster for the confirmation of its command and 2 for the network,
+  so the client gets the `504` of the server rather than a cut connection. The http client
+  without an operation (the ping and the configuration of the cluster) keeps its own timeout.
 - The token of the operation is checked before every request, and in a cluster before the request to
   every Array and every node: a cancelled operation sends no more requests. A write closes the start flag
   of its token right before its first changing request, so a write that is sent goes to its end;
@@ -66,6 +98,10 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
   are; timeouts that are not positive integer numbers of seconds raise `DekerServerError`.
 - A timeout the server cut down to its limit (the `X-Deker-Timeout-Capped` header) is logged as a warning
   with the seconds asked and the seconds applied.
+- `empty_trash` of the collection adapter calls `DELETE /trash` of the server with `background`; the
+  array adapters leave the emptying to the server, which empties its trash after each removal.
+- `get_by_id` and `get_by_primary_attributes` take keyword-only `for_deletion` (`deker` 2.0.0) and ignore
+  it: the server reads the metadata for a deletion its own way.
 
 ### Changed
 
@@ -83,6 +119,15 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
 - Clear error messages for a server response that is a dict and for an unread stream; an unused
   node traversal method is removed; the test of the client iteration that was marked as expected
   to fail runs again.
+- The deletion of an Array, a VArray or a collection, the clearing of a collection and `empty_trash`
+  wait for the answer of the server `write_lock_timeout` of the client and 7 s more with
+  `background=True`, and without any limit with `background=False`, whatever timeout `httpx_conf` gives
+  the http client.
+- The deletion of a VArray is one request: the client no longer lists the Arrays of the collection and
+  deletes them one by one, the server deletes them with the VArray; `delete_all_by_vid` sends nothing.
+- The clearing of a collection reads the answer of the server by the common rules: `200` is done, `404`
+  raises `DekerCollectionNotExistsError`, `503` raises `DekerClusterError` and `504`
+  `DekerTimeoutError`, as for the other operations, instead of `DekerServerError`.
 - An idle connection of the http client is dropped after 60 seconds, before the server drops it
   (75 seconds), and an idempotent request (GET, HEAD, PUT, DELETE) whose connection the server
   closed meanwhile is sent once more over a new connection. This closes the `Connection reset by
@@ -109,10 +154,26 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
 - A write of a VArray (creation, custom attributes, deletion) after the leader of the cluster changed
   is repeated on the new leader; before, the retry went to the old leader and failed with the same
   421 answer.
+- An error answer of the server whose body is not UTF-8 (a proxy, a cut body) raises the error of deker for its status,
+  as a body that is not JSON does, and a 400 to a creation of a collection with such a body is `DekerServerError`;
+  before, they failed with `UnicodeDecodeError` or `JSONDecodeError`.
+- A body the client cannot read no longer fails with an error of Python (`JSONDecodeError`, `UnicodeDecodeError`,
+  `KeyError`, `TypeError`, `AttributeError`): a `200` whose body is not the JSON expected (the metadata of an array
+  or a collection, the id of an array, the list of the arrays or of the collections) raises `DekerServerError` with
+  what the adapter was doing and the first bytes of the body; a `412` or a `421` whose body is not a complete
+  configuration of the cluster raises `DekerClusterError` (`Server responded with wrong config. It is not a complete
+  cluster config`) and the configuration of the client stays; a `413` whose body is not such JSON raises
+  `DekerDataPointsLimitError`; a ping whose JSON is not an object is no configuration.
+- The ping of a cluster with an incomplete configuration says so; before, it said
+  `No last-modified header found in response.`
+- The errors raised while the client handles an error of the JSON parser (the ping, `create_from_dict`) are raised
+  without the chained traceback of the parser.
 
 ### Internals and tooling
 
 - The messages of the log are formatted only when they are written.
+- `server_body`, the reader of the JSON object of an answer, moved from `base` to `errors`, so the http client
+  reads the answers the same way as the adapters; `base` still imports it.
 - The build moved from poetry to uv, ruff and pydoclint replace black, flake8, isort and darglint;
   `make ci`, `make test-matrix`, `make install-matrix`; `py.typed`, no type-check suppressions;
   100% test coverage required; tests in random order; `pytest-timeout` in the dev dependencies.
@@ -145,7 +206,7 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
 
 ### Changed
 
-- The data are sent as `application/octet-stream`.
+- The data is sent as `application/octet-stream`.
 
 ### Fixed
 
