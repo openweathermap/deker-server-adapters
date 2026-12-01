@@ -4,6 +4,7 @@ import re
 import warnings
 
 from functools import partial
+from typing import Any
 from urllib.parse import unquote
 from uuid import uuid4
 
@@ -12,7 +13,7 @@ import numpy as np
 import pytest
 
 from cantok import DefaultToken, SimpleToken
-from deker import DimensionSchema, VArraySchema
+from deker import AttributeSchema, DimensionSchema, VArraySchema
 from deker.arrays import VArray
 from deker.collection import Collection
 from deker.ctx import CTX
@@ -21,6 +22,7 @@ from deker.errors import (
     DekerArrayTypeError,
     DekerAttributesError,
     DekerCancelledError,
+    DekerCollectionNotExistsError,
     DekerLockError,
     DekerTimeoutError,
     DekerValidationError,
@@ -34,9 +36,11 @@ from deker_tools.typings import Sentinel, SentinelType
 from pytest_httpx import HTTPXMock
 
 from tests.conftest import (
+    ATTRIBUTE_TYPES,
     BROKEN_BODY_TEXT,
     BROKEN_LISTS_OF_SUCCESS,
     BROKEN_OBJECTS_OF_SUCCESS,
+    CLEARING_LOOKALIKE_WRITES,
     CLIENT_TIMEOUTS,
     CLUSTER_MODE,
     DELETION_TIMEOUTS,
@@ -281,20 +285,92 @@ def varray_requests(httpx_mock: HTTPXMock) -> list[httpx.Request]:
     return [r for r in httpx_mock.get_requests() if "/varray" in r.url.path and not r.url.path.endswith("/status")]
 
 
+@pytest.mark.parametrize("background", [False, True])
 def test_clear_success(
-    varray: VArray, httpx_mock: HTTPXMock, server_varray_adapter: ServerVarrayAdapter, mock_status: None
+    varray: VArray,
+    httpx_mock: HTTPXMock,
+    server_varray_adapter: ServerVarrayAdapter,
+    mock_status: None,
+    background: bool,
 ):
-    """The server clears a region by the body ``[]`` only; empty bytes would be data of the wrong shape, 400."""
+    """A clearing is the JSON body ``[]``: the body and its ``application/json`` type together make a clearing.
+
+    The server clears a region only for ``[]`` of the JSON type: the same two bytes sent as
+    ``application/octet-stream`` are the data of a write (see the test of the writes whose bytes are ``[]``),
+    and empty bytes are refused with 400.
+    """
     httpx_mock.add_response(url=re.compile(r".*varray.*"))
     assert (
         server_varray_adapter.clear(
-            varray, np.index_exp[:], timeout=Sentinel, background=False, _empty_trash=True, token=DefaultToken()
+            varray, np.index_exp[:], timeout=Sentinel, background=background, _empty_trash=True, token=DefaultToken()
         )
         is None
     )
     (sent,) = (request for request in varray_requests(httpx_mock) if request.method == "PUT")
     assert sent.content == b"[]"
+    assert sent.headers["Content-Type"] == "application/json"
+    # nothing else of the request changed: the same parameter of the background, no timeout of the call
+    assert dict(sent.url.params) == {"background": str(background).lower()}
+
+
+def one_axis_varray(
+    dtype: type, size: int, adapter_factory: AdaptersFactory, collection_adapter: ServerCollectionAdapter
+) -> VArray:
+    """Build a VArray of one axis of the size and of the dtype, of one Array, with the adapters of the factory.
+
+    :param dtype: the dtype of the VArray
+    :param size: the size of its only axis
+    :param adapter_factory: the factory of the adapters of the test
+    :param collection_adapter: the collection adapter of the test
+    :returns: the VArray
+    """
+    collection = Collection(
+        name="test",
+        schema=VArraySchema(dimensions=[DimensionSchema(name="x", size=size)], dtype=dtype, vgrid=(1,)),
+        adapter=collection_adapter,
+        factory=adapter_factory,
+        storage_adapter=HDF5StorageAdapter,
+    )
+    return VArray(
+        collection=collection,
+        adapter=adapter_factory.get_varray_adapter(collection.path, storage_adapter=HDF5StorageAdapter),
+        array_adapter=adapter_factory.get_array_adapter(collection.path, storage_adapter=HDF5StorageAdapter),
+        primary_attributes={},
+        custom_attributes={},
+        id_=str(uuid4()),
+    )
+
+
+@pytest.mark.parametrize(("dtype", "values", "lookalike"), CLEARING_LOOKALIKE_WRITES)
+def test_update_whose_bytes_are_the_clearing_body_is_sent_as_data(
+    adapter_factory: AdaptersFactory,
+    collection_adapter: ServerCollectionAdapter,
+    server_varray_adapter: ServerVarrayAdapter,
+    httpx_mock: HTTPXMock,
+    mock_status: None,
+    dtype: type,
+    values: list[int],
+    lookalike: bool,
+):
+    """A write whose bytes are ``[]`` goes as the bytes of ``application/octet-stream``, never as a clearing.
+
+    Why the case exists: the bytes of this write, 0x5B 0x5D, are the body of a clearing, ``[]``. Without the content
+    type a server cannot tell this write from a clearing: it filled the region with the fill value and answered 200,
+    the values 91 and 93 (uint8, int8) or 23899 (int16, uint16) were lost silently.
+    """
+    # the parameters are checked themselves: these values in this dtype are, or are not, the two bytes of ``[]``
+    expected = np.array(values, dtype=dtype)
+    assert (expected.tobytes() == b"[]") is lookalike
+    varray = one_axis_varray(dtype, len(values), adapter_factory, collection_adapter)
+    httpx_mock.add_response(url=re.compile(r".*varray.*"))
+
+    server_varray_adapter.update(varray, np.index_exp[:], values, timeout=Sentinel, token=DefaultToken())
+
+    (sent,) = (request for request in varray_requests(httpx_mock) if request.method == "PUT")
     assert sent.headers["Content-Type"] == "application/octet-stream"
+    assert sent.content == expected.tobytes()
+    # a write sends no parameter of a clearing
+    assert "background" not in sent.url.params
 
 
 def test_iter_success(
@@ -834,3 +910,123 @@ def test_a_vsubset_read_stops_between_its_arrays(
 
     assert len(httpx_mock.get_requests(url=re.compile(r".*/array/by-primary/.*"))) == read
     assert len(httpx_mock.get_requests(url=re.compile(r".*/subset/.*"))) == read
+
+
+def typed_varray_collection(
+    dtype: type, adapter_factory: AdaptersFactory, collection_adapter: ServerCollectionAdapter
+) -> Collection:
+    """A collection of VArrays with the primary attribute ``p`` and the custom attribute ``c`` of the type.
+
+    :param dtype: the type of both attributes
+    :param adapter_factory: the factory of the adapters of the test
+    :param collection_adapter: the collection adapter of the test
+    :returns: the collection
+    """
+    schema = VArraySchema(
+        dimensions=[DimensionSchema(name="x", size=1)],
+        attributes=[
+            AttributeSchema(name="p", dtype=dtype, primary=True),
+            AttributeSchema(name="c", dtype=dtype, primary=False),
+        ],
+        dtype=int,
+        vgrid=(1,),
+    )
+    return Collection(
+        name="test",
+        schema=schema,
+        adapter=collection_adapter,
+        factory=adapter_factory,
+        storage_adapter=HDF5StorageAdapter,
+    )
+
+
+@pytest.mark.parametrize(("dtype", "value", "sent", "path", "back"), ATTRIBUTE_TYPES)
+def test_the_attributes_of_a_varray_go_both_ways_as_deker_serializes_them(
+    dtype: type,
+    value: Any,
+    sent: Any,
+    path: str,
+    back: Any,
+    httpx_mock: HTTPXMock,
+    server_varray_adapter: ServerVarrayAdapter,
+    adapter_factory: AdaptersFactory,
+    collection_adapter: ServerCollectionAdapter,
+):
+    """A VArray is created, updated and looked up with its attributes in the serialized form of DEKER, and read back
+    as the types of the schema."""
+    collection = typed_varray_collection(dtype, adapter_factory, collection_adapter)
+    varray = VArray(
+        collection=collection,
+        adapter=server_varray_adapter,
+        array_adapter=adapter_factory.get_array_adapter(collection.path, storage_adapter=HDF5StorageAdapter),
+        primary_attributes={"p": value},
+        custom_attributes={"c": value},
+    )
+    meta = {"id": varray.id, "primary_attributes": {"p": sent}, "custom_attributes": {"c": sent}}
+    httpx_mock.add_response(url=re.compile(r".*/varrays$"), status_code=201, json={"id": varray.id})
+    httpx_mock.add_response(url=re.compile(r".*/varray/by-id/[^/]*$"), method="PUT")
+    httpx_mock.add_response(url=re.compile(r".*/varray/by-primary/.*"), json=meta)
+
+    server_varray_adapter.create(varray, timeout=Sentinel, token=DefaultToken())
+    server_varray_adapter.update_meta_custom_attributes(varray, {"c": value}, timeout=Sentinel, token=DefaultToken())
+    found = server_varray_adapter.get_by_primary_attributes(
+        {"p": value},
+        collection.varray_schema,
+        collection,
+        adapter_factory.get_array_adapter(collection.path, storage_adapter=HDF5StorageAdapter),
+        server_varray_adapter,
+    )
+
+    (created,) = httpx_mock.get_requests(method="POST")
+    (updated,) = httpx_mock.get_requests(method="PUT")
+    assert json.loads(created.content) == {
+        "primary_attributes": {"p": sent},
+        "custom_attributes": {"c": sent},
+        "id_": varray.id,
+    }
+    assert json.loads(updated.content) == {"custom_attributes": {"c": sent}}
+    assert unquote(httpx_mock.get_requests()[-1].url.path).endswith(f"/varray/by-primary/{path}")
+    assert found.id == varray.id
+    assert found.primary_attributes == {"p": back}
+    assert found.custom_attributes == {"c": back}
+    assert type(found.primary_attributes["p"]) is type(back)
+    assert type(found.custom_attributes["c"]) is type(back)
+
+
+@pytest.mark.parametrize("operation", ["read", "clear"])
+@pytest.mark.parametrize(
+    ("parameters", "error"),
+    [
+        pytest.param(["collection_name"], DekerCollectionNotExistsError, id="deleted-collection"),
+        pytest.param(["primary_attributes", "collection_name"], DekerCollectionNotExistsError, id="deleted-both"),
+        pytest.param(["primary_attributes"], None, id="live-collection-no-array"),
+    ],
+)
+def test_a_part_of_a_varray_of_a_deleted_collection_raises_the_collection_error_of_deker(
+    operation: str,
+    parameters: list[str],
+    error: type[DekerCollectionNotExistsError] | None,
+    two_arrays_varray: VArray,
+    httpx_mock: HTTPXMock,
+):
+    """The lookup of the Arrays of a VArray of a deleted collection answers 404 naming the collection: a read and a
+    clearing of its part raise DekerCollectionNotExistsError, as DEKER promises; before, the read gave the fill value
+    and the clearing did nothing. In a live collection a missing Array is still the fill value and nothing to clear,
+    the accepted limitation of a deleted VArray (README, Known limitations)."""
+    message = "Collection pair not found"
+    httpx_mock.add_response(
+        url=re.compile(r".*/array/by-primary/.*"),
+        status_code=404,
+        json={"code": 404, "message": message, "parameters": parameters},
+    )
+    part = two_arrays_varray[:]
+    if error:
+        with pytest.raises(error) as raised:
+            getattr(part, operation)()
+        assert type(raised.value) is error
+        assert str(raised.value) == f"Couldn't fetch array: {message}"
+    elif operation == "read":
+        assert np.array_equal(part.read(), np.full(2, two_arrays_varray.fill_value))
+    else:
+        assert part.clear() is None
+    assert [r for r in httpx_mock.get_requests() if "/subset/" in r.url.path or r.method != "GET"] == []

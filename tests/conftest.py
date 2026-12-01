@@ -101,6 +101,63 @@ CLIENT_TIMEOUTS = [
     pytest.param(httpx.Timeout(60), id="client-60-s"),
     pytest.param(httpx.Timeout(None), id="client-without-a-limit"),
 ]
+# Writes of a region of an Array or a VArray whose bytes are exactly the body of a clearing, ``[]``: the two bytes
+# 0x5B 0x5D. Two cells of uint8 or int8 with 91 and 93, or one cell of int16 or uint16 with 23899 (little-endian), give
+# these bytes. A server that told a clearing by the body alone, whatever its content type, filled such a region with
+# the fill value instead of writing it and answered 200: the data was lost silently. The client tells them apart by
+# the content type: a write is always ``application/octet-stream``, a clearing is ``application/json``. The last two
+# cases are ordinary writes, whose bytes are not ``[]``: the write is sent the same way.
+CLEARING_LOOKALIKE_WRITES = [
+    pytest.param(np.uint8, [91, 93], True, id="uint8-91-93"),
+    pytest.param(np.int8, [91, 93], True, id="int8-91-93"),
+    pytest.param(np.int16, [23899], True, id="int16-23899"),
+    pytest.param(np.uint16, [23899], True, id="uint16-23899"),
+    pytest.param(np.uint8, [93, 91], False, id="uint8-93-91-ordinary"),
+    pytest.param(np.int16, [7], False, id="int16-7-ordinary"),
+]
+# The types of the attributes of an Array or a VArray (the dtype of the schema), a value of each, the value the client
+# sends in the JSON of a creation and of an update of the custom attributes (the serialization of DEKER, as in the
+# metadata on the disk: a complex number as its string, a NumPy number as a Python one, a datetime as its ISO string, a
+# tuple as a list), the text of the value in the path of a lookup by the primary attributes (the value as DEKER reads it
+# back, as the server keeps it after it reads the JSON) and the value the client reads back from the same JSON in an
+# answer of the server. The types before complex and NumPy numbers (int, float, str, datetime, tuples) are sent as
+# before.
+ATTRIBUTE_TYPES = [
+    pytest.param(complex, 1 + 2j, "(1+2j)", "(1+2j)", 1 + 2j, id="complex"),
+    pytest.param(
+        np.complex128, np.complex128(1 + 2j), "(1+2j)", "(1+2j)", np.complex128(1 + 2j), id="numpy-complex128"
+    ),
+    pytest.param(np.float32, np.float32(0.1), float(np.float32(0.1)), "0.1", np.float32(0.1), id="numpy-float32"),
+    pytest.param(np.int64, np.int64(3), 3, "3", np.int64(3), id="numpy-int64"),
+    pytest.param(int, 5, 5, "5", 5, id="int"),
+    pytest.param(float, 1.5, 1.5, "1.5", 1.5, id="float"),
+    pytest.param(str, "x", "x", "x", "x", id="str"),
+    pytest.param(
+        datetime,
+        datetime(2024, 5, 6, 7, 8, tzinfo=timezone.utc),
+        "2024-05-06T07:08:00+00:00",
+        "2024-05-06T07:08:00+00:00",
+        datetime(2024, 5, 6, 7, 8, tzinfo=timezone.utc),
+        id="datetime",
+    ),
+    pytest.param(tuple, ((1, 2), "a"), [[1, 2], "a"], "((1, 2), 'a')", ((1, 2), "a"), id="nested-tuple"),
+    pytest.param(
+        tuple,
+        (np.float32(0.1), 1 + 2j),
+        [float(np.float32(0.1)), "(1+2j)"],
+        f"({float(np.float32(0.1))}, (1+2j))",
+        (float(np.float32(0.1)), 1 + 2j),
+        id="tuple-of-numpy-and-complex",
+    ),
+]
+# values of an answer of the server that do not fit the type of the attribute: the client refuses the metadata
+BROKEN_ATTRIBUTE_VALUES = [
+    pytest.param(complex, "a+bj", id="complex"),
+    pytest.param(np.complex128, "a+bj", id="numpy-complex128"),
+    pytest.param(np.float32, "x", id="numpy-float32"),
+    pytest.param(np.int64, "x", id="numpy-int64"),
+    pytest.param(int, "x", id="int"),
+]
 # the message of the server in the answers 404 below
 NOT_FOUND_MESSAGE = "Array 0f8e is not found"
 # answers of the server to a request of an Array or a VArray and the error each one raises: a 404 naming

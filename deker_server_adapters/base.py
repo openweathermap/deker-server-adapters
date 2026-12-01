@@ -16,10 +16,16 @@ from deker.errors import (
     DekerCollectionNotExistsError,
     DekerInstanceNotExistsError,
     DekerLockError,
+    DekerMemoryError,
     DekerTimeoutError,
     DekerVSubsetError,
 )
 from deker.tools.array import get_id
+from deker.tools.attributes import (
+    deserialize_attribute_nested_tuples,
+    serialize_attribute_nested_tuples,
+    serialize_attribute_value,
+)
 from deker.tools.time import convert_datetime_attrs_to_iso
 from deker.types import ArrayMeta, Data, Numeric, Slice
 from deker.types.private.typings import ArrayT
@@ -37,6 +43,7 @@ from deker_server_adapters.consts import (
     ATTRIBUTES_DICTIONARIES,
     BAD_REQUEST,
     COLLECTION_NAME_PARAM,
+    CONTENT_TOO_LARGE,
     EXCEPTION_CLASS_PARAM_NAME,
     LOCKED,
     NETWORK_TIMEOUT_MARGIN,
@@ -112,6 +119,30 @@ def server_parameters(response: Response) -> list[str]:
     return [name for name in parameters if isinstance(name, str)]
 
 
+def collection_not_found(response: Response) -> bool:
+    """Tell whether a response of the server is the 404 of a collection that does not exist.
+
+    The server names ``collection_name`` in the ``parameters`` of such a 404, whatever else they name; the text of the
+    answer is never read.
+
+    :param response: the response
+    :returns: ``True`` for a 404 naming the collection in its ``parameters``
+    """
+    return response.status_code == NOT_FOUND and COLLECTION_NAME_PARAM in server_parameters(response)
+
+
+def serialize_attributes(attributes: dict) -> dict:
+    """Serialize the attributes of an Array or a VArray for the JSON of a request, as DEKER writes its metadata.
+
+    A datetime becomes its ISO string, a complex number its string, a NumPy number a Python one, a tuple a tuple of
+    serialized elements (``serialize_attribute_value`` of DEKER); the server reads them back by the schema.
+
+    :param attributes: the values by the names of the attributes
+    :returns: the serialized values by the same names
+    """
+    return {name: serialize_attribute_value(value) for name, value in attributes.items()}
+
+
 def retry_after_of(response: Response) -> int | None:
     """Read the seconds of the Retry-After header of a response.
 
@@ -171,6 +202,8 @@ def raise_for_status(response: Response | None, message: str) -> NoReturn:
     :raises DekerInstanceNotExistsError: if the server answered 404 naming the Array or the VArray in its
       ``parameters`` and not the collection: the collection is there, the Array or the VArray does not exist
     :raises DekerLockError: if the server answered 423: the array is held by another process
+    :raises DekerMemoryError: if the server answered 413 with the ``class`` DekerMemoryError: the subset does not fit
+      the memory limit of the server; with the text of the server
     :raises DekerVSubsetError: if the server answered 409: some Arrays of the VArray could not be written
     :raises DekerTimeoutError: if the server answered 504: the read timeout of the operation is over
     :raises DekerClusterError: if the server answered 503: it cannot take the request now, with the seconds to wait
@@ -188,12 +221,17 @@ def raise_for_status(response: Response | None, message: str) -> NoReturn:
                 f"{message}: {server_message(response)}",
                 dictionaries=tuple(name for name in ATTRIBUTES_DICTIONARIES if name in parameters),
             )
-    if response.status_code == NOT_FOUND:
-        parameters = server_parameters(response)
-        if COLLECTION_NAME_PARAM in parameters:
-            raise DekerCollectionNotExistsError(f"{message}: {server_message(response)}")
-        if any(name in ARRAY_NOT_FOUND_PARAMS for name in parameters):
-            raise DekerInstanceNotExistsError(f"{message}: {server_message(response)}")
+    if collection_not_found(response):
+        raise DekerCollectionNotExistsError(f"{message}: {server_message(response)}")
+    if response.status_code == NOT_FOUND and any(
+        name in ARRAY_NOT_FOUND_PARAMS for name in server_parameters(response)
+    ):
+        raise DekerInstanceNotExistsError(f"{message}: {server_message(response)}")
+    if (
+        response.status_code == CONTENT_TOO_LARGE
+        and server_body(response).get(EXCEPTION_CLASS_PARAM_NAME) == DekerMemoryError.__name__
+    ):
+        raise DekerMemoryError(server_message(response))
     if response.status_code == LOCKED:
         raise DekerLockError(server_message(response))
     if response.status_code == WRITTEN_PARTLY:
@@ -340,8 +378,8 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
             return self.create_from_dict(array, timeout=timeout, token=token)
 
         kwargs = {
-            "primary_attributes": convert_datetime_attrs_to_iso(array.primary_attributes),
-            "custom_attributes": convert_datetime_attrs_to_iso(array.custom_attributes),
+            "primary_attributes": serialize_attributes(array.primary_attributes),
+            "custom_attributes": serialize_attributes(array.custom_attributes),
             "id_": array.id,
         }
         self.__post_array(array, kwargs, timeout=timeout, token=token)
@@ -378,8 +416,8 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         data["id_"] = id_
 
         kwargs = {
-            "primary_attributes": convert_datetime_attrs_to_iso(primary_attributes),
-            "custom_attributes": convert_datetime_attrs_to_iso(custom_attributes),
+            "primary_attributes": serialize_attributes(primary_attributes),
+            "custom_attributes": serialize_attributes(custom_attributes),
             "id_": id_,
         }
         response = self.__post_array(data, kwargs, timeout=timeout, token=token)
@@ -460,7 +498,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
 
         url = f"{self.path_stripped}/{self.type.name}/by-id/{array.id}"
         request_kwargs: dict[str, Any] = {
-            "json": {"custom_attributes": convert_datetime_attrs_to_iso(attributes)},
+            "json": {"custom_attributes": serialize_attributes(attributes)},
             **timeout_kwargs(timeout=timeout, default=self.ctx.config.write_lock_timeout),
         }
         mark_started(token)
@@ -558,6 +596,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         :raises DekerInstanceNotExistsError: if the server has no such array
         :raises DekerLockError: if the array is held by a writer
         :raises DekerTimeoutError: if the server answered 504: the read took longer than its timeout
+        :raises DekerMemoryError: if the subset does not fit the memory limit of the server
         :raises DekerServerError: if the server answered anything but 200, or sent a body of another size
         :raises DekerTimeoutServer: if the server did not answer in time
         """
@@ -609,15 +648,19 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         bounds: Slice,
         body: bytes,
         *,
+        content_type: str,
         timeout: int | SentinelType,
         params: dict[str, str],
         token: AbstractToken,
     ) -> None:
-        """Send the bytes of a region of the array to the server.
+        """Send the body of a write or of a clearing of a region of the array to the server.
 
         :param array: Array/Varray that will be updated
         :param bounds: Part of the array to update
-        :param body: raw bytes of the region in the array dtype; the empty list ``[]`` clears the region
+        :param body: raw bytes of the region in the array dtype, or the JSON ``[]`` of a clearing
+        :param content_type: the ``Content-Type`` of the body: ``application/octet-stream`` for the bytes of a write,
+          ``application/json`` for a clearing; the server tells a clearing by both, because the bytes of a write may
+          be ``[]`` too
         :param timeout: seconds to wait for the lock of each file, sent to the server; ``Sentinel`` - the default of
           the server
         :param params: query parameters of the request besides the timeout: the ``background`` of a clearing
@@ -627,14 +670,15 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         :raises DekerInstanceNotExistsError: if the server has no such array
         :raises DekerLockError: if the array is held by another process
         :raises DekerVSubsetError: if some Arrays of the VArray could not be written, the others are written
+        :raises DekerMemoryError: if the subset does not fit the memory limit of the server
         :raises DekerServerError: if the server answered anything but 200
         :raises DekerTimeoutServer: if the server did not answer in time
         """
         bounds_ = slices_to_str(bounds)
         url = f"{self.path_stripped}/{self.type.name}/by-id/{array.id}/subset/{bounds_}/data"
         request_kwargs: dict[str, Any] = {
-            "headers": {"Content-Type": "application/octet-stream"},
-            "data": body,
+            "headers": {"Content-Type": content_type},
+            "content": body,
             **timeout_kwargs(timeout=timeout, default=self.ctx.config.write_lock_timeout),
         }
         request_kwargs["params"] = {**request_kwargs.get("params", {}), **params}
@@ -682,7 +726,15 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         check(token)
         processed = self._process_data(array.dtype, array.shape, data, bounds)
         region = np.broadcast_to(processed, array[bounds].shape)
-        self.__put_data(array, bounds, region.tobytes(), timeout=timeout, params={}, token=token)
+        self.__put_data(
+            array,
+            bounds,
+            region.tobytes(),
+            content_type="application/octet-stream",
+            timeout=timeout,
+            params={},
+            token=token,
+        )
 
     def clear(
         self,
@@ -694,10 +746,11 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         _empty_trash: bool,
         token: AbstractToken,
     ) -> None:
-        """Clear a region of the array/varray on the server: the empty list ``[]`` is sent for it.
+        """Clear a region of the array/varray on the server: the empty JSON list ``[]`` is sent for it.
 
-        The server clears a region by this body only, whatever the content type; empty bytes are data of the wrong
-        shape for it.
+        The server clears a region by this body of the ``application/json`` type only: the same two bytes sent as
+        ``application/octet-stream`` are the data of a write, the values 91 and 93 of two uint8 cells for instance;
+        empty bytes are refused.
 
         :param array: Instance of array/varray
         :param bounds: Part of the array/varray that will be cleared
@@ -716,7 +769,13 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         """
         check(token)
         self.__put_data(
-            array, bounds, b"[]", timeout=timeout, params={"background": str(background).lower()}, token=token
+            array,
+            bounds,
+            b"[]",
+            content_type="application/json",
+            timeout=timeout,
+            params={"background": str(background).lower()},
+            token=token,
         )
 
     def is_deleted(self, array: ArrayT) -> bool:
@@ -742,12 +801,15 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
 
         raise DekerServerError(response, "Couldn't fetch an array")  # pragma: no cover  # guard: callers raise first
 
-    def _response_by_primary_attributes(self, primary_attributes: dict, schema: "BaseArraysSchema") -> Response | None:
+    def _response_by_primary_attributes(self, primary_attributes: dict, schema: "BaseArraysSchema") -> Response:
         """Ask the server for the array with the primary attributes.
+
+        A tuple goes into the path as DEKER reads it back from its serialized form, as the server keeps it: a NumPy
+        number inside becomes a Python one, a list a tuple.
 
         :param primary_attributes: Key attributes
         :param schema: Array or Varray schema
-        :returns: the response with the metadata of the array, or ``None`` if the server has no such array
+        :returns: the response with the metadata of the array, or the 404 of an array or a collection that is not there
         :raises DekerLockError: if the array is held by a writer
         :raises DekerServerError: if the server answered anything but 200 or 404
         """
@@ -755,7 +817,8 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         primary_attributes = convert_datetime_attrs_to_iso(primary_attributes) or {}
         for attr in schema.primary_attributes or ():
             if attr.dtype == tuple:
-                attrs.append(str(tuple(primary_attributes[attr.name])))
+                value = serialize_attribute_nested_tuples(primary_attributes[attr.name])
+                attrs.append(str(deserialize_attribute_nested_tuples(value)))
             else:
                 attrs.append(str(primary_attributes[attr.name]))
 
@@ -773,8 +836,6 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
             )
         if not response or response.status_code not in [STATUS_OK, NOT_FOUND]:
             raise_for_status(response, "Couldn't fetch array")
-        if response.status_code == NOT_FOUND:
-            return None
         return response
 
     def get_by_primary_attributes(
@@ -803,7 +864,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         response = self._response_by_primary_attributes(
             self._check_primary_attributes(primary_attributes, schema), schema
         )
-        if response is None:
+        if response.status_code == NOT_FOUND:
             return None
         return self.__create_array_from_response(
             response,
@@ -818,16 +879,22 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
     def get_id_by_primary_attributes(self, primary_attributes: dict, schema: "BaseArraysSchema") -> str | None:
         """Get the id of the array with the primary attributes: the server answers with the whole metadata anyway.
 
+        DEKER asks it for the Arrays of a VArray: a collection that is not there is its error, not an Array missing,
+        so a part of a VArray of a deleted collection is neither read as the fill value nor cleared as nothing.
+
         :param primary_attributes: Key attributes
         :param schema: Array or Varray schema
         :returns: the id, or ``None`` if the server has no such array
         :raises DekerFilterError: if the attributes are not exactly the primary attributes of the schema
+        :raises DekerCollectionNotExistsError: if the server answered the 404 of a collection that does not exist
         :raises DekerServerError: if the server answered anything but 200 or 404, or its answer has no id
         """
         response = self._response_by_primary_attributes(
             self._check_primary_attributes(primary_attributes, schema), schema
         )
-        if response is None:
+        if collection_not_found(response):
+            raise_for_status(response, "Couldn't fetch array")
+        if response.status_code == NOT_FOUND:
             return None
         id_ = success_body(response, "Couldn't fetch array", dict).get("id")
         if not isinstance(id_, str):
@@ -893,8 +960,12 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
     def __iter__(self) -> Generator["ArrayMeta", None, None]:
         """Iterate over the metadata of the arrays of the collection; in cluster mode the Arrays of every node.
 
+        A node that could not list the Arrays is skipped with a warning; the 404 of a deleted collection is its error.
+
         :yields: the metadata of every array
-        :raises DekerServerError: if the server could not list the VArrays, or sent a body that is not their list
+        :raises DekerCollectionNotExistsError: if the server answered the 404 of a collection that does not exist
+        :raises DekerServerError: if the server could not list the VArrays, or sent a body that is not their list; a
+          subclass or another error of deker as ``raise_for_status`` reads the answer
         """
         urls = [f"{self.collection_path.raw_url}/{self.type.name}s"]
         if self.type == ArrayType.array and self.client.cluster_mode:
@@ -905,10 +976,9 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
         for url in urls:
             response = self.client.get(url)
 
-            if response.status_code != STATUS_OK:
-                if self.type == ArrayType.array:
-                    logger.warning("Couldn't fetch arrays from node: %s", url)
-                else:
-                    raise DekerServerError(response, "Couldn't get list of arrays")
-            else:
+            if response.status_code == STATUS_OK:
                 yield from success_body(response, "Couldn't get list of arrays", list)
+            elif self.type == ArrayType.array and not collection_not_found(response):
+                logger.warning("Couldn't fetch arrays from node: %s", url)
+            else:
+                raise_for_status(response, "Couldn't get list of arrays")

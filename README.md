@@ -53,22 +53,32 @@ The adapters raise the errors a local storage raises. They read the status and t
 | `400` with `"class": "DekerAttributesError"` (a creation, an update of the custom attributes) | `DekerAttributesError`; its `dictionaries` are `primary_attributes` and `custom_attributes` as `parameters` names them |
 | `404` naming `collection_name` | `DekerCollectionNotExistsError`; so any `404` of an operation of a collection |
 | `404` naming `array_id` or `primary_attributes` | `DekerInstanceNotExistsError` |
+| `413` with `"class": "DekerMemoryError"` (a read or a write of a subset too big for the memory of the server) | `DekerMemoryError` with the text of the server; any other `413` is the quota of data points, `DekerDataPointsLimitError` |
 | `409`, `423`, `503`, `504` | see the table of the cluster below |
 | any other answer | `DekerServerError` |
 
 The text of the error says what the adapter was doing and the message of the server. A deletion of an
 Array, a VArray or a collection that is gone already returns `None`, and a lookup by id or by primary
-attributes returns `None` on a `404`, as with a local storage. An answer whose body is not the JSON the
-client expects (a proxy, a cut body) raises `DekerServerError` with the first bytes of the body, never
-an error of the JSON parser.
+attributes returns `None` on a `404`, as with a local storage. The listing of the Arrays or the VArrays
+of a deleted collection and a read, a write or a clearing of a part of a VArray of a deleted collection raise
+`DekerCollectionNotExistsError`. An answer whose body is not the JSON the client expects (a proxy, a cut
+body) raises `DekerServerError` with the first bytes of the body, never an error of the JSON parser.
+
+The attributes of an Array or a VArray go to the server and come back in the form DEKER™ writes into its
+metadata on the disk: a datetime as its ISO string, a complex number as its string (`"(1+2j)"`), a NumPy
+number as a Python number, a tuple as a list. The client reads the attributes of an answer back as the
+types of the schema.
 
 ### Known limitations
 
-A part of a VArray that was deleted gives no error through the server: a read returns the fill value
-and a clearing does nothing, because the client asks the server about the Arrays of that part, not
-about the VArray itself. With a local storage the same operations raise `DekerInstanceNotExistsError`.
-A write to a part of a deleted VArray fails: the server refuses to create its Arrays, and the adapter
-raises `DekerVSubsetError`.
+A part of a VArray that was deleted from a live collection gives no error through the server: a read
+returns the fill value and a clearing does nothing, because the client asks the server about the Arrays
+of that part, not about the VArray itself. With a local storage the same operations raise
+`DekerInstanceNotExistsError`. A write to a part of a deleted VArray fails: the server refuses to create
+its Arrays, and the adapter raises `DekerVSubsetError`.
+
+When the whole collection is deleted, a read, a write and a clearing of a part of its VArray raise
+`DekerCollectionNotExistsError`, as with a local storage.
 
 ## Working with a cluster
 

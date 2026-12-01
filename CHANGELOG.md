@@ -151,6 +151,36 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
 
 ### Fixed
 
+- A clearing of a subset sends the JSON body `[]` with `Content-Type: application/json`; a write still sends the bytes
+  of the region as `application/octet-stream`. Before, both went as `application/octet-stream`, and a server that told
+  a clearing by the body alone took a write whose bytes are `[]` (0x5B 0x5D: two `uint8` or `int8` cells with 91 and
+  93, one `int16` or `uint16` cell with 23899) for a clearing: it filled the region with the fill value and answered
+  `200`, the data was lost silently. deker-server 3.0.0 tells a clearing by both the body and its type and needs
+  this client or a newer one: the clearing of an earlier beta of the client, the bytes `[]`, is data for it, refused
+  with `400` as data of the wrong size, or, for a region of exactly two bytes, written as such (91 and 93 into two
+  `uint8` cells). An older server clears by the body `[]` whatever its type, so it serves the clearings of this
+  client, but still takes such a write for a clearing.
+- The attributes of an Array or a VArray go to the server in the form DEKER™ writes into its metadata
+  (`serialize_attribute_value`): a complex number as its string, a NumPy number as a Python number, a datetime as
+  its ISO string, a tuple as a list; before, a creation or an update of the custom attributes with a `complex`,
+  `np.complex128`, `np.float32` or `np.int64` attribute failed with `TypeError: Object of type complex is not JSON
+  serializable` and sent nothing. The attributes of an answer are read back as the types of the schema, as from
+  the metadata on the disk. A lookup by the primary attributes puts a tuple into the path as DEKER™ reads it back:
+  a NumPy number inside it as a Python number, a list as a tuple. Needs deker-server 3.0.0, which reads and answers
+  the attributes in the same form.
+- The listing of the Arrays or the VArrays of a deleted collection raises `DekerCollectionNotExistsError`: before,
+  the listing of the Arrays gave nothing, as if the node had not answered, and the listing of the VArrays raised
+  `DekerServerError`. A read, a write and a clearing of a part of a VArray of a deleted collection raise
+  `DekerCollectionNotExistsError` too: before, the read gave the fill value and the clearing did nothing. The
+  client tells a deleted collection by the `404` naming `collection_name` in its `parameters`. A node that could
+  not list the Arrays is still skipped with a warning; any other failed listing of the VArrays is read by the
+  common rules (`503` is `DekerClusterError`, `504` `DekerTimeoutError`, the others `DekerServerError` as before). A
+  lookup by id or by primary attributes in a deleted collection still returns `None`, as with a local storage.
+- A `413` of the server with the `class` `DekerMemoryError` (a subset too big for the memory of the server)
+  raises `DekerMemoryError` of DEKER™ with the text of the server, as the same subset raises locally; before, it
+  was `DekerServerError`. The `413` of the quota of data points is still `DekerDataPointsLimitError`.
+- The bytes of a write and of a clearing go to httpx as `content`: as `data`, httpx 0.28 warned with a
+  `DeprecationWarning` on every write.
 - A write of a VArray (creation, custom attributes, deletion) after the leader of the cluster changed
   is repeated on the new leader; before, the retry went to the old leader and failed with the same
   421 answer.
