@@ -12,7 +12,13 @@ from deker_tools.typings import Sentinel, SentinelType, is_sentinel
 from httpx import Response
 
 from deker_server_adapters.consts import REBALANCING_STATUS, STATUS_OK
-from deker_server_adapters.errors import DekerServerError, HashRingError, InvalidConfigHash
+from deker_server_adapters.errors import (
+    DekerBaseRateLimitError,
+    DekerClusterError,
+    DekerServerError,
+    HashRingError,
+    InvalidConfigHash,
+)
 from deker_server_adapters.models import Status
 from deker_server_adapters.utils.version import get_api_version
 
@@ -33,10 +39,14 @@ def _request(
     stream: bool = False,
     failures: list[str] | SentinelType = Sentinel,
 ) -> Response | None:
-    """Send one request to the given node; a node that fails is logged and answers ``None``.
+    """Send one request to the given node; a node that does not answer is logged and answers ``None``.
 
-    The reason of the failure is logged in one line at the error level, with the traceback at the debug level,
-    and is appended to ``failures`` as ``node: reason`` when the caller gave a list for it.
+    A node does not answer when the request fails for any reason but the answers the client turns into errors on
+    purpose: a changed cluster config, a refusal by a quota of the user and a cluster config the client cannot use.
+    Those are answers of the server, not a failure of the node, and are raised to the caller as they are.
+
+    The reason of a node that did not answer is logged in one line at the error level, with the traceback at the
+    debug level, and is appended to ``failures`` as ``node: reason`` when the caller gave a list for it.
 
     :param url: What we request
     :param retry_on_hash_failure: If we should retry on invalid hash
@@ -48,6 +58,9 @@ def _request(
     :param failures: where the reasons of the failures are collected, if the caller needs them; not given - nowhere
     :returns: response, or ``None`` if the node did not answer
     :raises InvalidConfigHash: if the cluster config changed and the request is not to be retried
+    :raises DekerRateLimitError: if the server answered 429
+    :raises DekerDataPointsLimitError: if the server refused the request as too large
+    :raises DekerClusterError: if a 412 or a 421 does not carry a complete cluster config
     """
     response = None
     request_url = f"{node.rstrip('/')}/{url.lstrip('/')}"
@@ -56,7 +69,7 @@ def _request(
         response = client.request(
             method, request_url, **kwargs, retry_on_hash_failure=retry_on_hash_failure, stream=stream
         )
-    except InvalidConfigHash:
+    except (InvalidConfigHash, DekerBaseRateLimitError, DekerClusterError):
         raise
     except Exception as e:
         logger.error("Could not get a response from %s: %s", node, e)
@@ -81,7 +94,10 @@ def make_request(
 ) -> Response | None:
     """Send the request to the nodes in random order until one answers with 200; a single node is asked once.
 
-    The token is checked before the request to every node: a cancelled operation asks no other node.
+    The token is checked before the request to every node: a cancelled operation asks no other node. Only a node
+    that does not answer passes the request to the next one; an error of the client raised on an answer of the
+    server stops the requests and goes to the caller: a refusal by a quota belongs to the user and another node
+    does not lift it, and another node knows no leader either when the answer carries no complete cluster config.
 
     :param retry_on_hash_failure: If we should retry on invalid hash
     :param method: HTTP Method
@@ -95,6 +111,10 @@ def make_request(
     :param token: token of the operation the request belongs to
     :returns: first received response, or ``None`` if no node answered
     :raises TokenCancelledError: if the token is cancelled before a request is sent
+    :raises InvalidConfigHash: if the cluster config changed and the request is not to be retried
+    :raises DekerRateLimitError: if a node answered 429
+    :raises DekerDataPointsLimitError: if a node refused the request as too large
+    :raises DekerClusterError: if a 412 or a 421 of a node does not carry a complete cluster config
     """
     response = None
     nodes = list(nodes)
@@ -211,6 +231,9 @@ def request_in_cluster(
     :raises TokenCancelledError: if the token is cancelled before a request is sent
     :raises TypeError: if the status check is asked for a dict instead of an array instance
     :raises DekerServerError: if the status check failed
+    :raises DekerRateLimitError: if the node answered 429
+    :raises DekerDataPointsLimitError: if the node refused the request as too large
+    :raises DekerClusterError: if a 412 or a 421 of the node does not carry a complete cluster config
     """
     check(token)
     client = ctx.extra["httpx_client"]

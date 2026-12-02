@@ -1,5 +1,8 @@
 import re
 
+from unittest.mock import patch
+
+import httpx
 import pytest
 
 from cantok import DefaultToken
@@ -12,10 +15,21 @@ from pytest_httpx import HTTPXMock
 from tests.conftest import FIRED_TOKENS, fired_token
 
 from deker_server_adapters.cluster_config import apply_config
-from deker_server_adapters.consts import REBALANCING_STATUS
-from deker_server_adapters.errors import HashRingError
+from deker_server_adapters.consts import (
+    NON_LEADER_WRITE,
+    RATE_ERROR_MESSAGE,
+    REBALANCING_STATUS,
+    TOO_LARGE_ERROR_MESSAGE,
+)
+from deker_server_adapters.errors import (
+    DekerBaseRateLimitError,
+    DekerClusterError,
+    DekerDataPointsLimitError,
+    DekerRateLimitError,
+    HashRingError,
+)
 from deker_server_adapters.models import Status
-from deker_server_adapters.utils.requests import get_node_of, request_in_cluster
+from deker_server_adapters.utils.requests import get_node_of, make_request, request_in_cluster
 
 
 def test_moved_array_is_requested_from_the_target_node(
@@ -105,3 +119,93 @@ def test_request_for_an_array_without_a_key_sends_nothing(ctx: CTX, httpx_mock: 
     with pytest.raises(HashRingError, match="nothing to hash"):
         request_in_cluster("v1/anything", {"primary_attributes": {}}, ctx, token=DefaultToken())
     assert not httpx_mock.get_requests()
+
+
+NODES = ["http://one.test", "http://two.test"]
+ANY_URL = re.compile(r".*/v1/anything$")
+
+
+def _ask(path: str, ctx: CTX, array: Array) -> httpx.Response | None:
+    """Send the request the way the adapters do: for an array to its node, or for metadata to every node in turn.
+
+    :param path: ``data`` - by the hash ring to the node of the array, ``metadata`` - to the nodes until one answers
+    :param ctx: Application context
+    :param array: the array of the data request
+    :returns: the response, or ``None`` if no node answered
+    """
+    if path == "data":
+        return request_in_cluster("v1/anything", array, ctx, token=DefaultToken())
+    return make_request(url="v1/anything", nodes=NODES, client=ctx.extra["httpx_client"], token=DefaultToken())
+
+
+@pytest.mark.parametrize("path", ["data", "metadata"])
+@pytest.mark.parametrize(
+    ("status", "body", "error", "message"),
+    [
+        pytest.param(429, None, DekerRateLimitError, RATE_ERROR_MESSAGE, id="429-rate-limit"),
+        pytest.param(
+            413,
+            {"class": "DatapointsLimitError"},
+            DekerDataPointsLimitError,
+            TOO_LARGE_ERROR_MESSAGE,
+            id="413-too-large",
+        ),
+    ],
+)
+def test_a_refusal_by_a_quota_reaches_the_caller_and_asks_no_other_node(
+    path: str,
+    status: int,
+    body: dict | None,
+    error: type[DekerBaseRateLimitError],
+    message: str,
+    ctx: CTX,
+    httpx_mock: HTTPXMock,
+    rate_limits_headers: dict,
+    array: Array,
+):
+    """The quota belongs to the user, not to the node: the error of the client with the limits of the server comes
+    out as it is, instead of the node counted as not answering, and no other node is asked."""
+    httpx_mock.add_response(url=ANY_URL, status_code=status, headers=rate_limits_headers, json=body)
+
+    with pytest.raises(error) as raised:
+        _ask(path, ctx, array)
+
+    assert type(raised.value) is error
+    assert raised.value.message == message
+    assert str(raised.value.limit) == rate_limits_headers["RateLimit-Limit"]
+    assert str(raised.value.remaining) == rate_limits_headers["RateLimit-Remaining"]
+    assert str(raised.value.reset) == rate_limits_headers["RateLimit-Reset"]
+    assert len(httpx_mock.get_requests(url=ANY_URL)) == 1
+
+
+@pytest.mark.parametrize("path", ["data", "metadata"])
+def test_a_non_leader_answer_without_a_complete_config_reaches_the_caller_and_asks_no_other_node(
+    path: str, ctx: CTX, httpx_mock: HTTPXMock, array: Array
+):
+    """A 421 without a complete cluster config breaks the protocol: it is DekerClusterError with its reason, not a
+    node that did not answer; another node knows no leader either, so it is not asked."""
+    httpx_mock.add_response(url=ANY_URL, status_code=NON_LEADER_WRITE, json={"mode": "cluster"})
+
+    with pytest.raises(DekerClusterError, match="not a complete cluster config"):
+        _ask(path, ctx, array)
+
+    assert len(httpx_mock.get_requests(url=ANY_URL)) == 1
+
+
+def test_a_node_that_does_not_answer_is_none_for_the_data(ctx: CTX, httpx_mock: HTTPXMock, array: Array):
+    httpx_mock.add_exception(httpx.ConnectTimeout("timed out"), url=ANY_URL)
+
+    assert request_in_cluster("v1/anything", array, ctx, token=DefaultToken()) is None
+    assert len(httpx_mock.get_requests(url=ANY_URL)) == 1
+
+
+def test_a_node_that_does_not_answer_passes_the_metadata_request_to_the_next(ctx: CTX, httpx_mock: HTTPXMock):
+    httpx_mock.add_exception(httpx.ConnectTimeout("timed out"), url=re.compile(r"http://one\.test/v1/anything$"))
+    httpx_mock.add_response(url=re.compile(r"http://two\.test/v1/anything$"), json={"answered": True})
+
+    with patch("deker_server_adapters.utils.requests.randint", return_value=0):
+        response = make_request(url="v1/anything", nodes=NODES, client=ctx.extra["httpx_client"], token=DefaultToken())
+
+    assert response is not None
+    assert response.json() == {"answered": True}
+    assert [request.url.host for request in httpx_mock.get_requests(url=ANY_URL)] == ["one.test", "two.test"]

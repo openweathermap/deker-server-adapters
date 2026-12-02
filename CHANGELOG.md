@@ -198,6 +198,12 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
   `No last-modified header found in response.`
 - The errors raised while the client handles an error of the JSON parser (the ping, `create_from_dict`) are raised
   without the chained traceback of the parser.
+- In a cluster a refusal by a quota of the user reaches the caller: a `429` raises `DekerRateLimitError` and a `413`
+  of the quota of data points `DekerDataPointsLimitError`, with the limits of the server, as on a single server, and
+  no other node is asked, since the quota belongs to the user, not to the node. A `412` or a `421` without a
+  complete configuration of the cluster raises its `DekerClusterError` there too. Before, a cluster took these
+  answers for a node that did not answer, asked the next node for a request of metadata and raised
+  `DekerServerError` without the reason (`Couldn't read the array`, `Couldn't get the collection`).
 
 ### Internals and tooling
 
