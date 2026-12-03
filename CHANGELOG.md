@@ -102,6 +102,13 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
   array adapters leave the emptying to the server, which empties its trash after each removal.
 - `get_by_id` and `get_by_primary_attributes` take keyword-only `for_deletion` (`deker` 2.0.0) and ignore
   it: the server reads the metadata for a deletion its own way.
+- `deker_server_adapters.retry_after(error)`: the seconds to wait before repeating an operation the
+  server refused for the moment, or `None`. It gives `retry_after` of `DekerClusterError` when it is a
+  positive whole number, and for `DekerVSubsetError` of DEKER™ whose `errors` (DEKER™ 2.0.0) are all
+  such refusals the longest of them: a write of a VArray goes Array by Array, and the refusals of its
+  Arrays come inside the group. Anything else gives `None`: a refusal without `Retry-After`, a group
+  without errors or with other errors in it, `DekerLockError`, any other error. The README shows one
+  retry loop for an Array and a VArray with it.
 
 ### Changed
 
@@ -151,6 +158,11 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
 
 ### Fixed
 
+- `DekerServerError` and its subclasses (`DekerClusterError`, `DekerTimeoutServer`, `HealthcheckError`)
+  survive `pickle` and `copy`: the copy is of the same class with the same message, text, `args` and
+  `retry_after`. Before, they were made again with the message in place of the response
+  and failed with `AttributeError`, so they could not cross the processes. The error keeps no
+  response, only the message made of it, so nothing of the answer is lost.
 - A clearing of a subset sends the JSON body `[]` with `Content-Type: application/json`; a write still sends the bytes
   of the region as `application/octet-stream`. Before, both went as `application/octet-stream`, and a server that told
   a clearing by the body alone took a write whose bytes are `[]` (0x5B 0x5D: two `uint8` or `int8` cells with 91 and

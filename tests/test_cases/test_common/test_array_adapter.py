@@ -63,7 +63,7 @@ from tests.conftest import (
 )
 from tests.params.slices import invalid_index_params, valid_index_params
 
-from deker_server_adapters import base
+from deker_server_adapters import base, retry_after
 from deker_server_adapters.array_adapter import ServerArrayAdapter
 from deker_server_adapters.collection_adapter import ServerCollectionAdapter
 from deker_server_adapters.errors import DekerClusterError, DekerServerError, DekerTimeoutServer
@@ -1834,3 +1834,19 @@ def test_the_body_of_a_write_goes_as_content_without_a_warning(
         getattr(server_array_adapter, method)(array, *args, **array_operation_kwargs(method))
     (sent,) = (r for r in array_requests(httpx_mock) if r.method == "PUT")
     assert sent.content == body
+
+
+def test_retry_after_of_an_array_write_refused_by_the_server(array: Array, httpx_mock: HTTPXMock, mock_status: None):
+    """An Array write refused with 503: DekerClusterError itself, and ``retry_after`` gives its seconds."""
+    httpx_mock.add_response(
+        url=re.compile(r".*/subset/.*"),
+        method="PUT",
+        status_code=503,
+        headers={"Retry-After": "10"},
+        json={"code": 503, "message": "Cluster is rebalancing, try again later"},
+    )
+    with pytest.raises(DekerClusterError) as info:
+        array[:].update(np.zeros(array.shape, dtype=array.dtype))
+    assert type(info.value) is DekerClusterError
+    assert info.value.retry_after == 10
+    assert retry_after(info.value) == 10

@@ -1,6 +1,6 @@
 from typing import Any
 
-from deker.errors import DekerBaseApplicationError
+from deker.errors import DekerBaseApplicationError, DekerVSubsetError
 from deker_tools.typings import Sentinel, SentinelType, is_sentinel
 from httpx import Response, ResponseNotRead
 
@@ -68,6 +68,18 @@ class DekerServerError(DekerBaseApplicationError):
         else:
             self.message = self._make_response_from_response(response, message)
         super().__init__(self.message)
+
+    def __reduce__(self) -> tuple[Any, ...]:
+        """Make the error again for ``pickle`` and ``copy``: from its message, without a response, then its attributes.
+
+        The error keeps no response, only the message made of it (the status and the body of the answer are in
+        it), so it is made again with ``Sentinel`` for the response and its message, which the message keeps as it
+        is; then its attributes (the message, ``retry_after``) are put back. The default of the
+        exceptions would pass the message as the response and fail.
+
+        :returns: the class, the arguments of its constructor and the attributes of the error
+        """
+        return type(self), (Sentinel, self.message), dict(self.__dict__)
 
 
 class DekerTimeoutServer(DekerServerError):
@@ -141,3 +153,43 @@ class HashRingError(DekerBaseApplicationError):
 
 class InvalidConfigHash(DekerBaseApplicationError):
     """If config was updated."""
+
+
+def _seconds_of_refusal(error: BaseException) -> int | None:
+    """Give the seconds of a refusal of the server for the moment.
+
+    :param error: an error
+    :returns: ``retry_after`` of ``DekerClusterError`` when it is a positive whole number (not ``True``); else ``None``
+    """
+    if not isinstance(error, DekerClusterError):
+        return None
+    seconds = error.retry_after
+    if isinstance(seconds, int) and not isinstance(seconds, bool) and seconds > 0:
+        return seconds
+    return None
+
+
+def retry_after(error: BaseException) -> int | None:
+    """Give the seconds to wait before repeating an operation the server refused for the moment, or ``None``.
+
+    The server answers ``503`` with ``Retry-After`` when it cannot take a request now: the adapters raise
+    ``DekerClusterError`` with ``retry_after``. A write of a subset of a VArray goes Array by Array, and DEKER
+    gathers the errors of the failed Arrays into ``DekerVSubsetError``: when every one of them is such a refusal,
+    the write is repeated after the longest wait.
+
+    :param error: the error an operation raised
+    :returns: ``retry_after`` of ``DekerClusterError`` when it is a positive whole number; for ``DekerVSubsetError``
+        whose ``errors`` are all such refusals, the longest of them; ``None`` for anything else, which is not to be
+        repeated as it is: an error without the seconds, a group without the errors or with other errors in it
+    """
+    if isinstance(error, DekerClusterError):
+        return _seconds_of_refusal(error)
+    if not isinstance(error, DekerVSubsetError) or not error.errors:
+        return None
+    waits = [_seconds_of_refusal(inner) for inner in error.errors]
+    longest = 0
+    for wait in waits:
+        if wait is None:
+            return None
+        longest = max(longest, wait)
+    return longest

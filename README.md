@@ -90,7 +90,7 @@ of its array. The answers that are special to a cluster:
 | `412` with the configuration | The configuration of the client is stale: the cluster was resized | Takes the new configuration; sends a request of an Array, of the data of a VArray and a lookup once more, to the node of the new configuration, and repeats a read of the metadata of a VArray; raises `InvalidConfigHash` for any other request (a collection, the creation, the custom attributes and the deletion of a VArray, the listing); a body that is not a complete configuration raises `DekerClusterError` and changes nothing | Repeats the operation after `InvalidConfigHash` |
 | `421` with the configuration | A change of the metadata went to a node that is not the leader | Takes the new configuration and sends the request once more to the leader; a body that is not a complete configuration raises `DekerClusterError` and changes nothing | Nothing |
 | `423` | The array is held by another process longer than the write lock timeout of the server (a deletion: a writer changes the array that long) | Raises `DekerLockError` | Repeats later |
-| `503` with `Retry-After` | The cluster cannot take the request now: no leader (`Retry-After: 1`), a rebalancing (`10`), the node is out of sync (`5`), the limit of the server (`1`) | Raises `DekerClusterError`, its `retry_after` holds the seconds of `Retry-After` | Waits and repeats |
+| `503` with `Retry-After` | The cluster cannot take the request now: no leader (`Retry-After: 1`), a rebalancing (`10`), the node is out of sync (`5`), the limit of the server (`1`) | Raises `DekerClusterError`, its `retry_after` holds the seconds of `Retry-After`; a write of a subset of a VArray raises `DekerVSubsetError` of DEKER™ with the refusals of its Arrays in `errors` | Waits `retry_after(error)` seconds and repeats |
 | `504` | A read took longer than its timeout, or the cluster did not confirm a change in time: the change may still be applied | Raises `DekerTimeoutError` | Checks the state before repeating a change |
 
 The adapter never repeats a request on its own, except for the two cases of the table. A rebalancing
@@ -100,15 +100,27 @@ left. A loop of the caller:
 ```python
 import time
 
-from deker_server_adapters.errors import DekerClusterError
+from deker.errors import DekerBaseApplicationError
+from deker_server_adapters import retry_after
 
 for _ in range(360):
     try:
-        array.delete()
+        varray[...].update(data)
         break
-    except DekerClusterError as error:
-        time.sleep(error.retry_after or 10)
+    except DekerBaseApplicationError as error:
+        seconds = retry_after(error)
+        if seconds is None:
+            raise
+        time.sleep(seconds)
 ```
+
+One loop serves an Array and a VArray. A write of a VArray goes Array by Array, a request each, so
+the refusals of the server (`503`) come inside `DekerVSubsetError` of DEKER™, in its `errors`.
+`retry_after(error)` gives the seconds of `DekerClusterError`, and of `DekerVSubsetError` whose every
+failed Array was refused so the longest of them; the Arrays written already are written once more
+with the same data, which changes nothing. Anything else, which is not to be repeated as it is (a
+refusal without `Retry-After`, a group with other errors in it, any other error), gives `None` and
+goes on to the caller.
 
 During the whole rebalancing, the move of the arrays and the removal of their old copies alike, the
 server answers `503` to every deletion and clearing (of an Array, a VArray, a collection or a

@@ -56,6 +56,7 @@ from tests.conftest import (
 )
 from tests.params.slices import invalid_index_params, valid_index_params
 
+from deker_server_adapters import retry_after
 from deker_server_adapters.array_adapter import ServerArrayAdapter
 from deker_server_adapters.collection_adapter import ServerCollectionAdapter
 from deker_server_adapters.errors import DekerClusterError, DekerServerError
@@ -1030,3 +1031,62 @@ def test_a_part_of_a_varray_of_a_deleted_collection_raises_the_collection_error_
     else:
         assert part.clear() is None
     assert [r for r in httpx_mock.get_requests() if "/subset/" in r.url.path or r.method != "GET"] == []
+
+
+class AnswerInTurn:
+    """Answer the requests with the responses given, one after the other, the last one ever after."""
+
+    def __init__(self, *responses: httpx.Response) -> None:
+        self.responses = list(responses)
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        return self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+
+
+def unavailable(seconds: str) -> httpx.Response:
+    """The answer of a server that cannot take the request now.
+
+    :param seconds: its Retry-After
+    :returns: the answer
+    """
+    body = {"code": 503, "message": "Cluster is rebalancing, try again later", "class": "ClusterRebalancingError"}
+    return httpx.Response(503, json=body, headers={"Retry-After": seconds})
+
+
+@pytest.mark.parametrize(
+    ("answers", "failed", "classes", "seconds"),
+    [
+        pytest.param(
+            (unavailable("10"), unavailable("5")), 2, ["DekerClusterError", "DekerClusterError"], 10, id="503-and-503"
+        ),
+        pytest.param((unavailable("10"), httpx.Response(200)), 1, ["DekerClusterError"], 10, id="503-and-200"),
+        pytest.param(
+            (unavailable("10"), httpx.Response(500, json={"message": "failed"})),
+            2,
+            ["DekerClusterError", "DekerServerError"],
+            None,
+            id="503-and-500",
+        ),
+    ],
+)
+def test_retry_after_of_a_vsubset_write_refused_by_the_server(
+    two_arrays_varray: VArray,
+    httpx_mock: HTTPXMock,
+    mock_status: None,
+    answers: tuple,
+    failed: int,
+    classes: list[str],
+    seconds: int | None,
+):
+    """A VArray write goes Array by Array: the refusals of the server come inside the group of DEKER, and
+    ``retry_after`` gives the longest wait when every failed Array was refused, ``None`` otherwise."""
+    httpx_mock.add_response(url=re.compile(r".*/array/by-primary/.*"), json={"id": str(uuid4())})
+    httpx_mock.add_callback(AnswerInTurn(*answers), url=re.compile(r".*/subset/.*"), method="PUT")
+    subset = two_arrays_varray[:]
+    with pytest.raises(DekerVSubsetError) as info:
+        subset.update(np.array([1, 2], dtype=np.int64))
+    group = info.value
+    assert type(group) is DekerVSubsetError
+    assert group.message == f"{subset!s} is written partly: {failed} of 2 Arrays failed, the others are written"
+    assert sorted(type(error).__name__ for error in group.errors) == classes
+    assert retry_after(group) == seconds
