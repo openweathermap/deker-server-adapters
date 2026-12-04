@@ -11,6 +11,8 @@ import pytest
 from deker.ctx import CTX
 from pytest_httpx import HTTPXMock
 
+from tests.conftest import CLUSTER_MODE
+
 from deker_server_adapters.consts import KEEPALIVE_EXPIRY, TOO_LARGE_ERROR_MESSAGE
 from deker_server_adapters.errors import DekerClusterError, DekerDataPointsLimitError
 from deker_server_adapters.httpx_client import HttpxClient
@@ -42,12 +44,17 @@ def test_an_idempotent_request_is_repeated_once_on_a_dropped_connection(
 
 
 @pytest.mark.parametrize("error", DROPPED)
-def test_a_post_is_not_repeated_on_a_dropped_connection(httpx_mock: HTTPXMock, ctx: CTX, error: httpx.TransportError):
+def test_a_post_is_not_repeated_on_a_dropped_connection(
+    httpx_mock: HTTPXMock, ctx: CTX, error: httpx.TransportError, mode: str
+):
+    """In a cluster a POST by a path goes to the leader: a connection to it not made is the refusal of a lost leader,
+    DekerClusterError, see the tests of the cluster; any other error goes to the caller as it is."""
     client: HttpxClient = ctx.extra["httpx_client"]
     url = re.compile(r".*/v1/collections$")
     httpx_mock.add_exception(error, method="POST", url=url)
+    expected = DekerClusterError if mode == CLUSTER_MODE and isinstance(error, httpx.ConnectError) else type(error)
 
-    with pytest.raises(type(error)):
+    with pytest.raises(expected):
         client.request("POST", "/v1/collections", json={"name": "test"})
 
     assert len(httpx_mock.get_requests(method="POST")) == 1
@@ -62,7 +69,8 @@ def test_a_request_dropped_twice_fails(httpx_mock: HTTPXMock, ctx: CTX):
     with pytest.raises(httpx.RemoteProtocolError):
         client.request("GET", "/v1/collection/test")
 
-    assert len(httpx_mock.get_requests(method="GET")) == 2
+    # a cluster pings the other node of the RAFT for the leader after the lost answer, see the tests of the cluster
+    assert len(httpx_mock.get_requests(method="GET", url=url)) == 2
 
 
 def test_a_streamed_request_is_repeated_too(httpx_mock: HTTPXMock, ctx: CTX):

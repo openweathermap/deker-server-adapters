@@ -77,8 +77,10 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         """
         check(token)
         mark_started(token)
-        response = self.client.delete(
+        response = self.client.request(
+            "DELETE",
             f"/{self.collection_url_prefix}/{collection.name}",
+            token=token,
             **deletion_kwargs(background=background, write_lock_timeout=self.ctx.config.write_lock_timeout),
         )
 
@@ -107,7 +109,9 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         data = collection.as_dict
         request_kwargs = timeout_kwargs(timeout=timeout, default=self.ctx.config.write_lock_timeout)
         mark_started(token)
-        response = self.client.post(f"/{self.collections_url_prefix}", json=data, **request_kwargs)
+        response = self.client.request(
+            "POST", f"/{self.collections_url_prefix}", json=data, token=token, **request_kwargs
+        )
         if response.status_code == STATUS_CREATED:
             return
 
@@ -156,9 +160,11 @@ class ServerCollectionAdapter(BaseServerAdapterMixin, BaseCollectionAdapter[Uri]
         check(token)
         array_type = "varrays" if collection.varray_schema else "arrays"
         mark_started(token)
-        response = self.client.put(
+        response = self.client.request(
+            "PUT",
             f"/{self.collection_url_prefix}/{collection.name}/{array_type}",
             json=[],
+            token=token,
             **deletion_kwargs(background=background, write_lock_timeout=self.ctx.config.write_lock_timeout),
         )
 

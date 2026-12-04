@@ -91,7 +91,8 @@ of its array. The answers that are special to a cluster:
 | `421` with the configuration | A change of the metadata went to a node that is not the leader | Takes the new configuration and sends the request once more to the leader; a body that is not a complete configuration raises `DekerClusterError` and changes nothing | Nothing |
 | `423` | The array is held by another process longer than the write lock timeout of the server (a deletion: a writer changes the array that long) | Raises `DekerLockError` | Repeats later |
 | `503` with `Retry-After` | The cluster cannot take the request now: no leader (`Retry-After: 1`), a rebalancing (`10`), the node is out of sync (`5`), the limit of the server (`1`) | Raises `DekerClusterError`, its `retry_after` holds the seconds of `Retry-After`; a write of a subset of a VArray raises `DekerVSubsetError` of DEKER™ with the refusals of its Arrays in `errors` | Waits `retry_after(error)` seconds and repeats |
-| `504` | A read took longer than its timeout, or the cluster did not confirm a change in time: the change may still be applied | Raises `DekerTimeoutError` | Checks the state before repeating a change |
+| `502` of the leader, or no connection to it | The RAFT instance of the leader is down: its gateway answers `502`, or the connection is not made; the request did not reach the RAFT | Reads the configuration again from `/ping` of the other nodes of the RAFT and takes the new leader; raises `DekerClusterError` with `retry_after` 1 | Waits `retry_after(error)` seconds and repeats: the request goes to the new leader |
+| `504` | A read took longer than its timeout, or the cluster did not confirm a change in time: the change may still be applied | Raises `DekerTimeoutError`; in a cluster, for a request to the leader, reads the configuration again as for a `502` | Checks the state before repeating a change |
 
 The adapter never repeats a request on its own, except for the two cases of the table. A rebalancing
 of the cluster may last for hours, and `Retry-After: 10` is the interval to ask again, not the time
@@ -121,6 +122,19 @@ failed Array was refused so the longest of them; the Arrays written already are 
 with the same data, which changes nothing. Anything else, which is not to be repeated as it is (a
 refusal without `Retry-After`, a group with other errors in it, any other error), gives `None` and
 goes on to the caller.
+
+The leader of the cluster takes the changes of the collections and of the VArrays. When its RAFT
+instance stops, its gateway answers `502`, or the connection to it is not made: the request did not
+reach the RAFT. The client reads the configuration again from `/ping` of the other nodes of the RAFT,
+one by one, 5 seconds each, until one answers with it, and raises `DekerClusterError` with
+`retry_after` 1, as for a cluster without a leader: the loop above repeats the operation, and it goes
+to the new leader. Until the RAFT elects one, the configuration still names the old leader or no node
+gives it: the refusal is the same, and the loop asks again. The answer of the leader lost after the
+request was sent (`504`, a read that timed out, a connection dropped) may come after the change was
+applied: the client reads the configuration again all the same, so the next operation goes to the new
+leader, but the error stays as it was, `DekerTimeoutError` or the error of httpx, and `retry_after`
+gives `None`. A cancelled operation sends no ping. The requests of the Arrays and the reads that go
+to the nodes by their addresses are not affected: they pass to the next node as before.
 
 During the whole rebalancing, the move of the arrays and the removal of their old copies alike, the
 server answers `503` to every deletion and clearing (of an Array, a VArray, a collection or a

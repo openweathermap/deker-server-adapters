@@ -59,6 +59,7 @@ from tests.params.slices import invalid_index_params, valid_index_params
 from deker_server_adapters import retry_after
 from deker_server_adapters.array_adapter import ServerArrayAdapter
 from deker_server_adapters.collection_adapter import ServerCollectionAdapter
+from deker_server_adapters.consts import LEADER_LOST_RETRY_AFTER
 from deker_server_adapters.errors import DekerClusterError, DekerServerError
 from deker_server_adapters.factory import AdaptersFactory
 from deker_server_adapters.varray_adapter import ServerVarrayAdapter
@@ -1090,3 +1091,137 @@ def test_retry_after_of_a_vsubset_write_refused_by_the_server(
     assert group.message == f"{subset!s} is written partly: {failed} of 2 Arrays failed, the others are written"
     assert sorted(type(error).__name__ for error in group.errors) == classes
     assert retry_after(group) == seconds
+
+
+# The leader of the cluster of the tests is localhost:8000, the other node of the RAFT localhost:8012; a single server
+# is localhost:8000 too. The operations of a VArray sent to the leader: its creation, its custom attributes, its
+# deletion.
+LEADER_CALLS = [param for param in TIMED_CALLS if param.id in ("create", "attributes", "delete")]
+NEW_LEADER_ID = "8381202B-8C95-487A-B9B5-0B5270568040"
+GATEWAY_PAGE = b"<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>"
+LEADER_VARRAY_ROUTES = re.compile(r"http://localhost:8000/v1/collection/test/varray.*")
+
+
+def ping_requests(httpx_mock: HTTPXMock) -> list[str]:
+    """The urls of the pings sent, the ping of the factory too."""
+    return [str(request.url) for request in httpx_mock.get_requests() if request.url.path == "/v1/ping"]
+
+
+def answered_by_the_new_leader(httpx_mock: HTTPXMock, mocked_ping: dict) -> None:
+    """Mock the ping of the other node of the RAFT: it names itself the leader; a single server and a cancelled
+    operation ping nothing."""
+    httpx_mock.add_response(
+        method="GET",
+        url="http://localhost:8012/v1/ping",
+        json={**mocked_ping, "leader_id": NEW_LEADER_ID},
+        is_optional=True,
+    )
+
+
+@pytest.mark.parametrize(("method", "args", "status", "body", "setting"), LEADER_CALLS)
+def test_a_502_of_the_leader_is_a_refusal_for_the_moment_in_a_cluster_only(
+    method: str,
+    args: tuple,
+    status: int,
+    body: bytes,
+    setting: str,
+    varray: VArray,
+    httpx_mock: HTTPXMock,
+    server_varray_adapter: ServerVarrayAdapter,
+    mode: str,
+    mocked_ping: dict,
+):
+    """The gateway of the leader answers 502 when its RAFT instance is down. In a cluster the request did not reach the
+    RAFT: the client takes the new leader and raises DekerClusterError with retry_after, and the repeated call goes to
+    the new leader; a single server answers DekerServerError, as before, and pings nothing."""
+    client = server_varray_adapter.client
+    pings = ping_requests(httpx_mock)
+    httpx_mock.add_response(url=LEADER_VARRAY_ROUTES, status_code=502, content=GATEWAY_PAGE)
+    answered_by_the_new_leader(httpx_mock, mocked_ping)
+    httpx_mock.add_response(
+        url=re.compile(r"http://localhost:8012/v1/collection/test/varray.*"),
+        status_code=status,
+        content=body,
+        is_optional=True,  # a single server has no leader to move to
+    )
+    kwargs = write_kwargs(method, timeout=Sentinel, token=DefaultToken())
+
+    with pytest.raises(DekerServerError) as raised:
+        getattr(server_varray_adapter, method)(varray, *args, **kwargs)
+
+    if mode == CLUSTER_MODE:
+        assert type(raised.value) is DekerClusterError
+        assert retry_after(raised.value) == LEADER_LOST_RETRY_AFTER
+        assert str(client.base_url) == "http://localhost:8012"
+        assert ping_requests(httpx_mock) == [*pings, "http://localhost:8012/v1/ping"]
+        getattr(server_varray_adapter, method)(varray, *args, **kwargs)
+        assert [request.url.port for request in varray_requests(httpx_mock)] == [8000, 8012]
+    else:
+        assert type(raised.value) is DekerServerError
+        assert retry_after(raised.value) is None
+        assert "status=502" in str(raised.value)
+        assert str(client.base_url) == "http://localhost:8000"
+        assert ping_requests(httpx_mock) == pings
+
+
+@pytest.mark.parametrize(("method", "args", "status", "body", "setting"), LEADER_CALLS)
+def test_a_504_of_the_leader_stays_the_timeout_error_and_the_new_leader_is_taken_in_a_cluster(
+    method: str,
+    args: tuple,
+    status: int,
+    body: bytes,
+    setting: str,
+    varray: VArray,
+    httpx_mock: HTTPXMock,
+    server_varray_adapter: ServerVarrayAdapter,
+    mode: str,
+    mocked_ping: dict,
+):
+    """A 504 of the leader may come after the change was applied: it stays DekerTimeoutError, which is not repeated as
+    it is; in a cluster the client takes the new leader all the same, for the next operation."""
+    client = server_varray_adapter.client
+    pings = ping_requests(httpx_mock)
+    httpx_mock.add_response(url=LEADER_VARRAY_ROUTES, status_code=504, json={"code": 504, "message": "Gateway Timeout"})
+    answered_by_the_new_leader(httpx_mock, mocked_ping)
+
+    with pytest.raises(DekerTimeoutError) as raised:
+        getattr(server_varray_adapter, method)(
+            varray, *args, **write_kwargs(method, timeout=Sentinel, token=DefaultToken())
+        )
+
+    assert retry_after(raised.value) is None
+    if mode == CLUSTER_MODE:
+        assert str(client.base_url) == "http://localhost:8012"
+        assert ping_requests(httpx_mock) == [*pings, "http://localhost:8012/v1/ping"]
+    else:
+        assert str(client.base_url) == "http://localhost:8000"
+        assert ping_requests(httpx_mock) == pings
+
+
+@pytest.mark.parametrize(("method", "args", "status", "body", "setting"), LEADER_CALLS)
+def test_the_token_of_a_varray_operation_is_checked_before_the_ping_for_the_leader(
+    method: str,
+    args: tuple,
+    status: int,
+    body: bytes,
+    setting: str,
+    varray: VArray,
+    httpx_mock: HTTPXMock,
+    server_varray_adapter: ServerVarrayAdapter,
+    mode: str,
+    mocked_ping: dict,
+):
+    """The token of the operation reaches the http client: cancelled while the leader was asked, it stops the
+    operation before the ping in a cluster; a single server pings nothing and answers DekerServerError."""
+    token = SimpleToken()
+    pings = ping_requests(httpx_mock)
+    httpx_mock.add_callback(partial(cancel_and_answer, token, 502, GATEWAY_PAGE), url=LEADER_VARRAY_ROUTES)
+    answered_by_the_new_leader(httpx_mock, mocked_ping)
+
+    expected = TokenCancelledError if mode == CLUSTER_MODE else DekerServerError
+    with pytest.raises(expected):
+        getattr(server_varray_adapter, method)(varray, *args, **write_kwargs(method, timeout=Sentinel, token=token))
+
+    assert token.cancelled
+    assert ping_requests(httpx_mock) == pings
+    assert str(server_varray_adapter.client.base_url) == "http://localhost:8000"

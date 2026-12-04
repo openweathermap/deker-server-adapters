@@ -67,6 +67,7 @@ class ClusterConfig:
     :param current: the nodes serving the data now
     :param target: the nodes the data is being moved to, only while the cluster is rebalancing
     :param cluster_status: status reported by the server
+    :param raft: the nodes of the RAFT, sorted by their ids; the client asks them for the config when the leader is lost
     """
 
     mode: str
@@ -74,6 +75,7 @@ class ClusterConfig:
     current: list[Node]
     target: list[Node] | None = None  # Only appears when cluster in rebalancing mode
     cluster_status: str | None = ""
+    raft: list[Node] = field(default_factory=list)
     __hash_ring: HashRing[Node] = field(init=False)
     __hash_ring_target: HashRing[Node] = field(init=False)
 
@@ -87,8 +89,8 @@ class ClusterConfig:
         """
         leader_id = cluster_config_dict["leader_id"]
 
-        # cluster always returns all current RAFT nodes, thus we don't need to check target config to know the leader
-        # we won't need RAFT cluster config after getting the leader
+        # cluster always returns all current RAFT nodes, thus we don't need to check target config to know the leader;
+        # the RAFT nodes are kept to look for the leader when it is lost
         raft_nodes = _nodes_from_dicts(cluster_config_dict["raft"])
         leader = next((node for node in raft_nodes if node.id == leader_id), None)
 
@@ -104,6 +106,7 @@ class ClusterConfig:
             current=current,
             target=target,
             cluster_status=cluster_config_dict.get("cluster_status"),
+            raft=raft_nodes,
         )
 
 

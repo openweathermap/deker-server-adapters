@@ -109,6 +109,20 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
   Arrays come inside the group. Anything else gives `None`: a refusal without `Retry-After`, a group
   without errors or with other errors in it, `DekerLockError`, any other error. The README shows one
   retry loop for an Array and a VArray with it.
+- A cluster finds its new leader when the RAFT instance of the old one is down. A request to the leader (a
+  change of a collection or of a VArray, `empty_trash`) that its gateway answers with `502`, or whose
+  connection is not made (`ConnectError`, `ConnectTimeout`), did not reach the RAFT: the client reads the
+  configuration of the cluster again from `/ping` of the other nodes of the RAFT, one by one, 5 seconds
+  each, takes the first complete one as it takes the configuration of a `412` (the leader, the base url,
+  the hash of the configuration) and raises `DekerClusterError` with `retry_after` 1, so the retry loop of
+  the README repeats the operation on the new leader. When no node gives a configuration or it still names
+  the old leader, the refusal is the same. Before, such a request raised `DekerServerError` (`502`) or the
+  error of httpx, and every next one went to the old leader until it came back. An answer of the leader
+  lost after the request was sent (`504`, `ReadTimeout`, `ReadError`, `RemoteProtocolError`) may come after
+  the change was applied: the client reads the configuration again too, but raises the same error as before,
+  and `retry_after` gives `None` for it. The token of the operation is checked before every ping. A single
+  server and the requests to the nodes by their addresses (the Arrays, the reads of the metadata of a VArray
+  and of a collection, the listings) are not affected.
 
 ### Changed
 
@@ -220,6 +234,8 @@ Released together with DEKER™ 2.0.0; requires `deker>=2,<3` and `deker-tools>=
 ### Internals and tooling
 
 - The messages of the log are formatted only when they are written.
+- `ClusterConfig` keeps the nodes of the RAFT in `raft`; `HttpxClient.request` takes the method and the url
+  by name and a keyword-only `token`, which the adapters pass for the requests to the leader.
 - `server_body`, the reader of the JSON object of an answer, moved from `base` to `errors`, so the http client
   reads the answers the same way as the adapters; `base` still imports it.
 - The build moved from poetry to uv, ruff and pydoclint replace black, flake8, isort and darglint;

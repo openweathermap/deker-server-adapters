@@ -18,6 +18,7 @@ from tests.conftest import (
     BROKEN_LISTS_OF_SUCCESS,
     BROKEN_OBJECTS_OF_SUCCESS,
     CLIENT_TIMEOUTS,
+    CLUSTER_MODE,
     DELETION_TIMEOUTS,
     FIRED_TOKENS,
     NOT_FOUND_ANSWERS_404,
@@ -26,7 +27,9 @@ from tests.conftest import (
     operation_kwargs,
 )
 
+from deker_server_adapters import retry_after
 from deker_server_adapters.collection_adapter import ServerCollectionAdapter
+from deker_server_adapters.consts import LEADER_LOST_RETRY_AFTER
 from deker_server_adapters.errors import DekerClusterError, DekerServerError
 from deker_server_adapters.factory import AdaptersFactory
 
@@ -497,3 +500,105 @@ def test_empty_trash_504_is_a_timeout_error_with_the_text_of_the_server(
     httpx_mock.add_response(method="DELETE", status_code=504, json={"code": 504, "message": message})
     with pytest.raises(DekerTimeoutError, match=f"^The trash wasn't emptied: {re.escape(message)}$"):
         collection_adapter.empty_trash(background=False)
+
+
+# The leader of the cluster of the tests is localhost:8000, the other node of the RAFT localhost:8012; a single server
+# is localhost:8000 too. The operations of the collection adapter sent to the leader, with the method of their
+# request: the creation, the deletion and the clearing of a collection and the emptying of the trash.
+LEADER_OPERATIONS = [
+    pytest.param("create", "POST", id="create"),
+    pytest.param("delete", "DELETE", id="delete"),
+    pytest.param("clear", "PUT", id="clear"),
+    pytest.param("empty_trash", "DELETE", id="empty-trash"),
+]
+NEW_LEADER_ID = "8381202B-8C95-487A-B9B5-0B5270568040"
+GATEWAY_PAGE = b"<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>"
+
+
+def call_on_leader(collection_adapter: ServerCollectionAdapter, method: str, collection: Collection, token) -> None:
+    """Call an operation of the collection adapter sent to the leader; the emptying of the trash takes no token."""
+    if method == "empty_trash":
+        collection_adapter.empty_trash(background=False)
+    else:
+        getattr(collection_adapter, method)(collection, **{**operation_kwargs(method), "token": token})
+
+
+def ping_requests(httpx_mock: HTTPXMock) -> list[str]:
+    """The urls of the pings sent, the ping of the factory too."""
+    return [str(request.url) for request in httpx_mock.get_requests() if request.url.path == "/v1/ping"]
+
+
+@pytest.mark.parametrize(("method", "http_method"), LEADER_OPERATIONS)
+def test_a_502_of_the_leader_is_a_refusal_for_the_moment_in_a_cluster_only(
+    method: str,
+    http_method: str,
+    mode: str,
+    collection_adapter: ServerCollectionAdapter,
+    collection: Collection,
+    httpx_mock: HTTPXMock,
+    mocked_ping: dict,
+):
+    """The gateway of the leader answers 502 when its RAFT instance is down. In a cluster the request did not reach the
+    RAFT: the client takes the new leader from the ping of the other node of the RAFT and raises DekerClusterError
+    with retry_after; a single server answers DekerServerError, as before, and pings nothing."""
+    client = collection_adapter.client
+    pings = ping_requests(httpx_mock)
+    httpx_mock.add_response(
+        method=http_method, url=re.compile(r"http://localhost:8000/v1/.*"), status_code=502, content=GATEWAY_PAGE
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url="http://localhost:8012/v1/ping",
+        json={**mocked_ping, "leader_id": NEW_LEADER_ID},
+        is_optional=True,  # a single server and a cancelled operation ping nothing
+    )
+
+    with pytest.raises(DekerServerError) as raised:
+        call_on_leader(collection_adapter, method, collection, DefaultToken())
+
+    if mode == CLUSTER_MODE:
+        assert type(raised.value) is DekerClusterError
+        assert retry_after(raised.value) == LEADER_LOST_RETRY_AFTER
+        assert str(client.base_url) == "http://localhost:8012"
+        assert ping_requests(httpx_mock) == [*pings, "http://localhost:8012/v1/ping"]
+    else:
+        assert type(raised.value) is DekerServerError
+        assert retry_after(raised.value) is None
+        assert "status=502" in str(raised.value)
+        assert str(client.base_url) == "http://localhost:8000"
+        assert ping_requests(httpx_mock) == pings
+
+
+@pytest.mark.parametrize(("method", "http_method"), [p for p in LEADER_OPERATIONS if p.id != "empty-trash"])
+def test_the_token_of_the_operation_is_checked_before_the_ping_for_the_leader(
+    method: str,
+    http_method: str,
+    mode: str,
+    collection_adapter: ServerCollectionAdapter,
+    collection: Collection,
+    httpx_mock: HTTPXMock,
+    mocked_ping: dict,
+):
+    """The token of the operation reaches the http client: cancelled while the leader was asked, it stops the
+    operation before the ping in a cluster; a single server pings nothing and answers DekerServerError."""
+    token = SimpleToken()
+    pings = ping_requests(httpx_mock)
+    httpx_mock.add_callback(
+        partial(cancel_and_answer, token, 502, GATEWAY_PAGE),
+        method=http_method,
+        url=re.compile(r"http://localhost:8000/v1/.*"),
+    )
+    httpx_mock.add_response(
+        method="GET",
+        url="http://localhost:8012/v1/ping",
+        json={**mocked_ping, "leader_id": NEW_LEADER_ID},
+        is_optional=True,  # a single server and a cancelled operation ping nothing
+    )
+
+    expected = TokenCancelledError if mode == CLUSTER_MODE else DekerServerError
+    with pytest.raises(expected):
+        call_on_leader(collection_adapter, method, collection, token)
+
+    assert token.cancelled
+    assert ping_requests(httpx_mock) == pings
+    assert str(collection_adapter.client.base_url) == "http://localhost:8000"

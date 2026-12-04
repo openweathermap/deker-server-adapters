@@ -22,6 +22,21 @@ def test_config_without_leader_is_rejected(mocked_ping: dict):
         ClusterConfig.from_dict({**mocked_ping, "leader_id": "missing"})
 
 
+def test_the_config_keeps_the_nodes_of_the_raft_sorted_by_their_ids(mocked_ping: dict, nodes: list[dict]):
+    """The nodes of the RAFT are kept: the client asks them for the config when the leader is lost."""
+    config = ClusterConfig.from_dict({**mocked_ping, "raft": list(reversed(nodes))})
+
+    assert [node.id for node in config.raft] == sorted(node["id"] for node in nodes)
+    assert [node.url.raw_url for node in config.raft] == ["http://localhost:8012", "http://localhost:8000"]
+    assert config.leader in config.raft
+
+
+def test_a_config_built_without_the_nodes_of_the_raft_has_none(mocked_ping: dict):
+    config = ClusterConfig(mode="cluster", leader=ClusterConfig.from_dict(mocked_ping).leader, current=[])
+
+    assert config.raft == []
+
+
 def test_target_nodes_build_a_second_ring(ctx: CTX, mocked_ping: dict, nodes: list[dict]):
     apply_config({**mocked_ping, "target": nodes[:1]}, ctx)
     assert isinstance(ctx.extra["hash_ring_target"], HashRing)

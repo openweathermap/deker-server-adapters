@@ -352,7 +352,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
                 url, array, self.ctx, method="POST", request_kwargs=request_kwargs, token=token
             )
         else:
-            response = self.client.post(url, **request_kwargs)
+            response = self.client.request("POST", url, token=token, **request_kwargs)
 
         if response is None or response.status_code != STATUS_CREATED:
             raise_for_status(response, f"Couldn't create the {self.type.name}")
@@ -507,7 +507,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
                 url, array, self.ctx, should_check_status=True, method="PUT", request_kwargs=request_kwargs, token=token
             )
         else:
-            response = self.client.put(url, **request_kwargs)
+            response = self.client.request("PUT", url, token=token, **request_kwargs)
         if response is None or response.status_code != STATUS_OK:
             raise_for_status(response, "Couldn't update attributes")
 
@@ -543,7 +543,7 @@ class ServerArrayAdapterMixin(BaseServerAdapterMixin, IArrayAdapter[Uri, ArrayT]
                 token=token,
             )
         else:
-            response = self.client.delete(url, **request_kwargs)
+            response = self.client.request("DELETE", url, token=token, **request_kwargs)
 
         if response is None or response.status_code != STATUS_OK:
             try:

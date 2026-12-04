@@ -6,6 +6,7 @@ STATUS_OK = 200
 STATUS_CREATED = 201
 BAD_REQUEST = 400
 NOT_FOUND = 404
+BAD_GATEWAY = 502  # the gateway of a node did not reach the server behind it: the server did not get the request
 TIMEOUT = 504  # the read timeout of the operation is over on the server
 CONTENT_TOO_LARGE = 413
 TOO_MANY_REQUESTS = 429
@@ -50,6 +51,11 @@ TIMEOUTS_KEY = "timeouts"  # key of the ping answer with the timeouts of the ser
 # the defaults and the limits of the timeouts of the server, in seconds, under TIMEOUTS_KEY
 SERVER_TIMEOUTS = ("read_timeout", "write_lock_timeout", "max_read_timeout", "max_write_lock_timeout")
 TIMEOUT_LIMITS = "timeout_limits"  # key of the context extra with the limits of the server, for the logs
+# seconds to wait before repeating a request the leader of the cluster did not get (its gateway answered 502, the
+# connection to it was not made), once the config of the cluster is read again from the other nodes of the RAFT: the
+# Retry-After the server gives when the cluster has no leader
+LEADER_LOST_RETRY_AFTER = 1
+LEADER_PING_TIMEOUT = 5  # seconds a node of the RAFT has to answer the ping that looks for the leader
 
 
 class ArrayType(Enum):

@@ -209,3 +209,70 @@ def test_a_node_that_does_not_answer_passes_the_metadata_request_to_the_next(ctx
     assert response is not None
     assert response.json() == {"answered": True}
     assert [request.url.host for request in httpx_mock.get_requests(url=ANY_URL)] == ["one.test", "two.test"]
+
+
+# the leader of the cluster of the tests is localhost:8000, the other node of the RAFT localhost:8012
+LEADER_ADDRESS = "http://localhost:8000"
+GATEWAY_PAGE = b"<html><head><title>502 Bad Gateway</title></head><body>nginx</body></html>"
+LOST_NODE_ANSWERS = [
+    pytest.param({"status_code": 502, "content": GATEWAY_PAGE}, id="502"),
+    pytest.param({"status_code": 504, "json": {"code": 504}}, id="504"),
+    pytest.param({"exception": httpx.ConnectError("[Errno 111] Connection refused")}, id="refused"),
+    pytest.param({"exception": httpx.ReadTimeout("timed out")}, id="read-timeout"),
+]
+
+
+def _add_answer(httpx_mock: HTTPXMock, answer: dict, **matchers: object) -> None:
+    """Mock an answer: an exception of httpx when ``answer`` has one, else a response with its arguments."""
+    if "exception" in answer:
+        httpx_mock.add_exception(answer["exception"], **matchers)
+    else:
+        httpx_mock.add_response(**answer, **matchers)
+
+
+@pytest.mark.parametrize("answer", LOST_NODE_ANSWERS)
+def test_a_node_on_the_host_of_the_leader_passes_the_metadata_request_to_the_next_and_pings_nothing(
+    answer: dict, ctx: CTX, httpx_mock: HTTPXMock, mocked_ping: dict
+):
+    """The nodes are asked by their addresses, not as the leader: a node that does not answer 200, even on the address
+    of the leader, passes the request to the next one as before; no ping for the leader, the config stays."""
+    config = ctx.extra["cluster_config"]
+    _add_answer(httpx_mock, answer, url=f"{LEADER_ADDRESS}/v1/anything")
+    httpx_mock.add_response(url="http://two.test/v1/anything", json={"answered": True})
+    httpx_mock.add_response(url=re.compile(r".*/v1/ping$"), json={**mocked_ping, "leader_id": "x"}, is_optional=True)
+
+    with patch("deker_server_adapters.utils.requests.randint", return_value=0):
+        response = make_request(
+            url="v1/anything",
+            nodes=[LEADER_ADDRESS, "http://two.test"],
+            client=ctx.extra["httpx_client"],
+            token=DefaultToken(),
+        )
+
+    assert response is not None
+    assert response.json() == {"answered": True}
+    assert [request.url.path for request in httpx_mock.get_requests()].count("/v1/ping") == 0
+    assert ctx.extra["cluster_config"] is config
+
+
+@pytest.mark.parametrize("answer", LOST_NODE_ANSWERS)
+def test_a_node_of_an_array_on_the_host_of_the_leader_is_answered_as_before_and_pings_nothing(
+    answer: dict, ctx: CTX, httpx_mock: HTTPXMock, array: Array
+):
+    """A request of an Array goes to its node by the hash ring: a 502 or a 504 is its answer, an error of the
+    connection is a node that did not answer (None), as before; no ping for the leader, the config stays."""
+    config = ctx.extra["cluster_config"]
+    _add_answer(httpx_mock, answer, url=ANY_URL)
+    pings = [request for request in httpx_mock.get_requests() if request.url.path == "/v1/ping"]
+
+    with patch.object(ctx.extra["hash_ring"], "get_node", return_value=config.leader):
+        response = request_in_cluster("v1/anything", array, ctx, token=DefaultToken())
+
+    if "exception" in answer:
+        assert response is None
+    else:
+        assert response.status_code == answer["status_code"]
+    # a refused connection of a GET is tried once more over a new connection, as before
+    assert {str(request.url) for request in httpx_mock.get_requests(url=ANY_URL)} == {f"{LEADER_ADDRESS}/v1/anything"}
+    assert [request for request in httpx_mock.get_requests() if request.url.path == "/v1/ping"] == pings
+    assert ctx.extra["cluster_config"] is config
