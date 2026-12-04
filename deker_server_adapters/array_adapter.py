@@ -1,22 +1,27 @@
-from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
-from typing import TYPE_CHECKING, Type, Union
+import builtins
 
+from concurrent.futures import ThreadPoolExecutor
+from typing import TYPE_CHECKING
+
+from cantok import AbstractToken
 from deker.ABC.base_adapters import BaseArrayAdapter, BaseStorageAdapter
+from deker.arrays import Array
 from deker.ctx import CTX
+from deker.uri import Uri
 
 from deker_server_adapters.base import ServerArrayAdapterMixin
-from deker_server_adapters.consts import STATUS_OK, ArrayType
-from deker_server_adapters.errors import DekerServerError
+from deker_server_adapters.consts import ArrayType
 from deker_server_adapters.httpx_client import HttpxClient
 
 if TYPE_CHECKING:
     from deker import Collection
-    from deker.uri import Uri
 
 
-class ServerArrayAdapter(ServerArrayAdapterMixin, BaseArrayAdapter):
-    """Server realization for array adapter."""
+class ServerArrayAdapter(ServerArrayAdapterMixin[Array], BaseArrayAdapter[Uri]):
+    """Adapter of the ``Arrays`` of a collection on a DEKER™ server.
+
+    In cluster mode an ``Array`` lives on the node the hash ring picks by its primary attributes.
+    """
 
     client: HttpxClient
     type = ArrayType.array
@@ -24,11 +29,18 @@ class ServerArrayAdapter(ServerArrayAdapterMixin, BaseArrayAdapter):
 
     def __init__(
         self,
-        collection_path: Union["Uri", Path],
+        collection_path: Uri,
         ctx: CTX,
         executor: ThreadPoolExecutor,
-        storage_adapter: Type["BaseStorageAdapter"],
+        storage_adapter: builtins.type["BaseStorageAdapter"],  # `type` is shadowed by the class attribute
     ) -> None:
+        """ServerArrayAdapter constructor.
+
+        :param collection_path: uri of the collection
+        :param ctx: context of the client
+        :param executor: thread pool the Arrays of a VArray are processed in
+        :param storage_adapter: type of the adapter of the files, unused on the server side
+        """
         super().__init__(
             collection_path,
             ctx,
@@ -37,40 +49,13 @@ class ServerArrayAdapter(ServerArrayAdapterMixin, BaseArrayAdapter):
         )
         self.executor = executor
 
-    def delete_all_by_vid(self, vid: str, collection: "Collection") -> None:
-        """Delete all arrays that have that vid.
+    def delete_all_by_vid(self, vid: str, collection: "Collection", *, token: AbstractToken) -> None:
+        """Do nothing: the request of ``delete`` of the VArray has deleted its Arrays on the server already.
 
-        :param vid: Id of virtual array
-        :param collection: Instance of deker's collection
+        The server deletes a VArray whole: its symlink, every Array it is made of and its json file, as
+        ``delete_main_file`` of the VArray adapter says. Nothing is left for the client to find or to send.
+
+        :param vid: not used: see above
+        :param collection: not used: see above
+        :param token: not used: the deletion of the VArray has checked it and sent its request before
         """
-        all_arrays_response = self.client.get(f"{self.collection_path.raw_url}/arrays/")
-        if all_arrays_response.status_code == STATUS_OK:
-            arrays_with_vid = [
-                array["id"] for array in all_arrays_response.json() if array["primary_attributes"].get("vid") == vid
-            ]
-
-            def delete_by_id(id_: str) -> bool:
-                """Try to delete array with given id.
-
-                :param id_: Id of array.
-                """
-                try:
-                    response = self.client.delete(f"{self.collection_path.raw_url}/array/by-id/{id_}")
-                    if response.status_code != STATUS_OK:
-                        raise DekerServerError(response, "Couldn't delete the array")
-                except Exception:
-                    return False
-                return True
-
-            results = self.executor.map(delete_by_id, arrays_with_vid)
-            errors = []
-            for i, result in enumerate(results):
-                if not result:
-                    errors.append(arrays_with_vid[i])
-            if errors:
-                raise DekerServerError(
-                    None,
-                    f"Not all arrays were deleted. Failed arrays: {errors}",
-                )
-            return
-        raise DekerServerError(all_arrays_response, "Couldn't fetch list of the arrays")
